@@ -19,6 +19,7 @@
 #include "dispatch_aarch64.h"
 #include "mem_aarch64.h"
 #include "cv_shim.h"
+#include "std_shim.h"
 
 #ifndef CS_PLT_MAP
 #define CS_PLT_MAP "plt_map_magic.h"
@@ -50,7 +51,19 @@ void cs_dispatch_init(uint8_t *mem, uint64_t mem_size, uint64_t arena_start) {
     free_head = 0;
 }
 
+uint64_t cs_guest_alloc_locked(uint64_t size, uint64_t align);
+static volatile int arena_lock;
+static void arena_acquire(void) { while (__sync_lock_test_and_set(&arena_lock, 1)) { } __sync_synchronize(); }
+static void arena_release(void) { __sync_synchronize(); __sync_lock_release(&arena_lock); }
+
 uint64_t cs_guest_alloc(uint64_t size, uint64_t align) {
+    arena_acquire();
+    uint64_t r = cs_guest_alloc_locked(size, align);
+    arena_release();
+    return r;
+}
+
+uint64_t cs_guest_alloc_locked(uint64_t size, uint64_t align) {
     if (align < 16) align = 16;
     size = (size + 15) & ~(uint64_t)15;
     uint64_t prev = 0, cur = free_head;
@@ -79,9 +92,11 @@ uint64_t cs_guest_alloc(uint64_t size, uint64_t align) {
 
 void cs_guest_free(uint64_t ptr) {
     if (!ptr) return;
+    arena_acquire();
     uint64_t base = ptr - 16;
     *(uint64_t *)(cs_mem + base) = free_head;
     free_head = base;
+    arena_release();
 }
 
 static char *gp(uint64_t addr) { /* guest pointer -> host pointer, bounds-checked */
@@ -134,6 +149,7 @@ static void set_d(Cpu *c, int i, double d) { uint64_t u; memcpy(&u, &d, 8); cpu_
 
 static int handle_import(Cpu *c, const char *sym) {
     if (cv_shim_handle(c, sym)) return 1;
+    if (std_shim_handle(c, sym)) return 1;
     uint64_t a0 = c->x[0], a1 = c->x[1], a2 = c->x[2], a3 = c->x[3];
     (void)a3;
 
