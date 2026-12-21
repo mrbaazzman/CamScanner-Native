@@ -31,9 +31,27 @@ libmagicenhancer 935 funcs / 240k ops; libpagescanner 5,668 funcs / 2.1M ops.
 - Note: every JNI root still needs 44-116 cv/MNN/CVNN undefs at runtime — Phase 4 is
   the cv::Mat shim boundary (check Android OpenCV version in libopencv.so vs PC OpenCV layout).
 
-## Phase 4 (next)
-- cv::* shim layer over PC OpenCV with guest-layout cv::Mat conversion; start with the
-  ~64 cv imports of libmagicenhancer (Mat ctor/zeros/create/GaussianBlur/findContours/...).
+## Phase 4a (done)
+- APK OpenCV identified as a custom **3.4.2** build (`opencv-mobile`). Guest `cv::Mat` layout
+  (96B) verified against both 3.4.2 headers and recompiled ctor field offsets:
+  flags@0 dims@4 rows@8 cols@12 data@16 datastart@24 dataend@32 datalimit@40 allocator@48
+  u@56 size.p@64 step.p@72 step.buf@80. Type: depth=flags&7, cn=((flags>>3)&511)+1, CONT=1<<14.
+- `runtime/cv_shim.c`: guest-layout Mat lifecycle (external/scalar/ROI ctors, create, copySize,
+  clone, copyTo, reshape, convertTo, setTo, release/deallocate, zeros) with fake UMatData
+  (refcount huge so guest-inline release() leaks instead of virtual-unmap crashing),
+  plus blur/GaussianBlur, cvtColor, erode/dilate/morphologyEx, getStructuringElement,
+  bitwise/absdiff/compare, split/merge, resize, copyMakeBorder, integral, sum/mean/meanStdDev,
+  minMaxLoc, normalize (MINMAX/L2/INF), distanceTransform (L2 EDT/L1/C), connectedComponents
+  (+Stats), remap, boundingRect, minAreaRect, RotatedRect::points, MatConstIterator::seek,
+  MatExpr operators (+,abs,>,>=,<=,*,/). Covers 57 of libmagicenhancer's 64 cv imports.
+- Verified: `runtime/test_cv_shim.c` ALL OK (zeros, GaussianBlur vs analytic kernel, cvtColor
+  fixed-point luma, integral, structuring element + erode, boundingRect) through real PLT
+  addresses; dispatch/AES regressions still pass. Link tests with runtime/cv_shim.c included.
+
+## Phase 4b (next)
+- findContours (+hierarchy), inpaint, floodFill, SVD::compute, imread/imwrite (stb_image).
 - MNN/CVNN interpreter shim or recompile libCVNN.so; model_cipher model extraction.
-- libc++ guest-layout shims for std::string/vector/map used across the boundary.
-- PC front-end: call recompiled deshadow/scan roots from CamScannerPC GUI (../CamScannerPC).
+- libc++ guest-layout shims for std::string/vector/map used across the boundary
+  (std::string SSO layout, vector<Mat> already handled for split/merge).
+- Execute a full JNI root (deshadowImagePtrNew) end-to-end in the harness; wire into
+  CamScannerPC GUI (../CamScannerPC) as the front-end.

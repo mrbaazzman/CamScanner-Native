@@ -18,6 +18,7 @@
 
 #include "dispatch_aarch64.h"
 #include "mem_aarch64.h"
+#include "cv_shim.h"
 
 #ifndef CS_PLT_MAP
 #define CS_PLT_MAP "plt_map_magic.h"
@@ -132,6 +133,7 @@ static double get_d(Cpu *c, int i) { uint64_t u = cpu_get_d(c, i); double d; mem
 static void set_d(Cpu *c, int i, double d) { uint64_t u; memcpy(&u, &d, 8); cpu_set_d(c, i, u); }
 
 static int handle_import(Cpu *c, const char *sym) {
+    if (cv_shim_handle(c, sym)) return 1;
     uint64_t a0 = c->x[0], a1 = c->x[1], a2 = c->x[2], a3 = c->x[3];
     (void)a3;
 
