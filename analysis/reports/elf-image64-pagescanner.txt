@@ -1,0 +1,30 @@
+file            : analysis\libs\libpagescanner.so
+ELF type/machine: 3/183  entry=0x74290
+LOAD segments   : 2  image_end=0xc59fb8 (12,951,480 bytes)
+  vaddr=0x00000000 offset=0x00000000 filesz=12,829,016 memsz=12,829,016
+  vaddr=0x00c401f0 offset=0x00c3c1f0 filesz=   77,648 memsz=  105,928
+symbols         : 3,340 total, 3,026 defined, 311 undefined, 2,775 functions
+relocations     : 7,478
+  R_AARCH64_ABS64         1,459
+  R_AARCH64_GLOB_DAT        176
+  R_AARCH64_JUMP_SLOT     1,465
+  R_AARCH64_RELATIVE      4,378
+unresolved syms : 311 names, 705 slots
+  _ZTVN10__cxxabiv120__si_class_type_infoE         189
+  __cxa_pure_virtual                               117
+  _ZTVN10__cxxabiv117__class_type_infoE            38
+  _ZTVN10__cxxabiv121__vmi_class_type_infoE        11
+  _ZTISt9exception                                 7
+  _ZNSt13runtime_errorD2Ev                         4
+  _ZTVN10__cxxabiv119__pointer_type_infoE          4
+  _ZTIi                                            4
+  _ZNSt6__ndk119__shared_weak_countD2Ev            3
+  _ZTISt13runtime_error                            3
+  _ZNKSt13runtime_error4whatEv                     3
+  _ZNSt9exceptionD2Ev                              3
+  _ZTVN10__cxxabiv116__enum_type_infoE             2
+  _ZTINSt6__ndk119__shared_weak_countE             2
+  _ZNKSt9exception4whatEv                          2
+init_array      : 40 constructors, first: ['0x7429c', '0x743f4', '0x74410', '0x7442c', '0x74448']
+
+loader status   : OK

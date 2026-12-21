@@ -1,0 +1,6 @@
+# User-supplied APK libs and generated dumps (same rule as Asphalt*-Native)
+analysis/libs/
+analysis/reports/*_pcode.tsv
+analysis/ghidra-work/
+build/
+__pycache__/

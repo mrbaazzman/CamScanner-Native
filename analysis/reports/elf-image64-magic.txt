@@ -1,0 +1,30 @@
+file            : analysis\libs\libmagicenhancer.so
+ELF type/machine: 3/183  entry=0x128f0
+LOAD segments   : 2  image_end=0x555668 (5,592,680 bytes)
+  vaddr=0x00000000 offset=0x00000000 filesz=5,517,524 memsz=5,517,524
+  vaddr=0x00553308 offset=0x00543308 filesz=    7,792 memsz=    9,056
+symbols         : 582 total, 345 defined, 234 undefined, 278 functions
+relocations     : 796
+  R_AARCH64_ABS64           156
+  R_AARCH64_GLOB_DAT         57
+  R_AARCH64_JUMP_SLOT       353
+  R_AARCH64_RELATIVE        230
+unresolved syms : 234 names, 286 slots
+  _ZTVN10__cxxabiv120__si_class_type_infoE         30
+  _ZTVN10__cxxabiv117__class_type_infoE            8
+  _ZNSt6__ndk119__shared_weak_countD2Ev            5
+  _ZTINSt6__ndk119__shared_weak_countE             4
+  _ZNSt9exceptionD2Ev                              3
+  _ZTVN10__cxxabiv116__enum_type_infoE             2
+  _ZTISt9exception                                 2
+  _ZNKSt9exception4whatEv                          2
+  _ZTVN10__cxxabiv121__vmi_class_type_infoE        2
+  _ZTIi                                            2
+  __cxa_thread_atexit_impl                         2
+  __gxx_personality_v0                             2
+  _ZTINSt6__ndk18ios_baseE                         1
+  _ZN5ccinn3NetD1Ev                                1
+  _ZNSt6__ndk15ctypeIcE2idE                        1
+init_array      : 19 constructors, first: ['0x12918', '0x12934', '0x12950', '0x1296c', '0x12988']
+
+loader status   : OK
