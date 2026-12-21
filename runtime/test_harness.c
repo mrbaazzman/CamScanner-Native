@@ -5,17 +5,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include "cpu_aarch64.h"
-
-uint64_t guest_mem_size;
-void guest_fault(uint64_t addr, int write) {
-    fprintf(stderr, "guest_fault addr=0x%llx write=%d\n", (unsigned long long)addr, write);
-    abort();
-}
-void call_import(Cpu *c, uint8_t *mem, uint64_t plt) {
-    (void)c; (void)mem;
-    fprintf(stderr, "unexpected call_import plt=0x%llx\n", (unsigned long long)plt);
-    abort();
-}
+#include "dispatch_aarch64.h"
+/* guest_mem_size/guest_fault/call_import now provided by dispatch_aarch64.c */
 
 void fn_05dde8(Cpu *c, uint8_t *mem); /* AES_set_encrypt_key closure entry */
 
@@ -33,6 +24,7 @@ int main(int argc, char **argv) {
     uint8_t *mem = calloc(1, guest_mem_size);
     if (fread(mem, 1, img, f) != (size_t)img) { fprintf(stderr, "short read\n"); return 2; }
     fclose(f);
+    cs_dispatch_init(mem, guest_mem_size, (uint64_t)img);
 
     uint64_t key_addr = (uint64_t)img + 0x1000;
     uint64_t out_addr = (uint64_t)img + 0x2000;

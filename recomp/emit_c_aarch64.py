@@ -12,6 +12,7 @@ from pcode import parse, Func, Insn, Op, Varnode  # noqa: E402
 PLT_START = 0
 PLT_END = 0
 IMAGE_BASE = 0x100000  # Ghidra ELF load base recorded in dump header H line
+PLT_DEFS = {}  # plt guest addr -> defined guest addr (same-lib PLT calls), from --plt-defs
 
 
 def call_targets(func: Func):
@@ -44,6 +45,9 @@ def collect_closure(root: Func, by_entry: dict):
                     pending.append(by_entry[target])
             else:
                 externals.add(target)
+                dv = PLT_DEFS.get(target)  # PLT to a same-lib defined symbol: follow it too
+                if dv is not None and dv in by_entry and dv not in seen:
+                    pending.append(by_entry[dv])
     order.sort(key=lambda f: f.entry)
     return order, externals
 
@@ -142,7 +146,7 @@ def cast_expr(expr: str, size: int) -> str:
             return f"(uint64_t)({expr})"
         return f"((uint64_t)({expr}) & 0x{(1 << (8 * size)) - 1:x}ull)"
     if size < 16:
-        return f"((unsigned __int128)({expr}) & (unsigned __int128)0x{(1 << (8 * size)) - 1:x})"
+        return f"(((unsigned __int128)({expr})) & (((unsigned __int128)1 << {8 * size}) - 1))"
     raise ValueError(f"unsupported size {size}")
 
 
@@ -277,7 +281,8 @@ class Emitter:
             self.line(self.wr(out, self.rd(a[0])))
         elif o == "INT_SEXT":
             src = a[0].size
-            self.line(self.wr(out, f"(int32_t)(int{src * 8}_t){self.rd(a[0])}"))
+            stype = f"int{min(src * 8, 64)}_t"
+            self.line(self.wr(out, f"(int32_t)({stype}){self.rd(a[0])}"))
         elif o == "SUBPIECE":
             off = int(a[1].value, 10) if a[1].is_const else 0
             self.line(self.wr(out, f"(({self.rd(a[0])}) >> {8 * off})"))
@@ -294,6 +299,8 @@ class Emitter:
             self.line(self.wr(out, f"sborrow{bits}({self.rd(a[0])}, {self.rd(a[1])})"))
         elif o == "LZCOUNT":
             self.line(self.wr(out, f"clz{bits}({self.rd(a[0])})"))
+        elif o == "POPCOUNT":
+            self.line(self.wr(out, f"popcnt{bits}({self.rd(a[0])})"))
         elif o == "LOAD":
             addr = self.addr_expr(a[1])
             if w in (1, 2, 4, 8, 16):
@@ -328,6 +335,15 @@ class Emitter:
             elif name == "ExclusiveMonitorsStatus":
                 if out is not None:
                     self.line(self.wr(out, "c->exc"))
+            elif name == "MP_INT_ABS":
+                self.line(self.wr(out, f"abs32({self.rd(a[1])})"))
+            elif name in ("Hint_Prefetch", "Yield"):
+                self.line(f"/* CALLOTHER {name}: no-op on host */")
+            elif name == "SoftwareBreakpoint":
+                if out is not None and len(a) > 3:
+                    self.line(self.wr(out, self.rd(a[3])))
+            elif name == "a64_TBL":
+                self.emit_neon("tbl", op)
             elif name.startswith("NEON_"):
                 self.emit_neon(name[5:], op)
             elif name == "setISAMode":
@@ -336,7 +352,7 @@ class Emitter:
                 src = a[1]
                 signed = name == "VectorSignedToFloat"
                 fn = "i2f" if signed else "u2f"
-                ctype = f"{'int' if signed else 'uint'}{src.size * 8}_t"
+                ctype = f"{'int' if signed else 'uint'}{min(src.size * 8, 64)}_t"
                 self.line(self.wr(out, f"{fn}{bits}(({ctype}){self.rd(src)})"))
             elif name in ("VectorFloatToSigned", "VectorFloatToUnsigned"):
                 src = a[1]
@@ -356,13 +372,16 @@ class Emitter:
             self.line(self.wr(out, f"roundf{bits}({self.rd(a[0])})"))
         elif o == "INT2FLOAT":
             src_bits = a[0].size * 8
-            self.line(self.wr(out, f"i2f{bits}((int{src_bits}_t){self.rd(a[0])})"))
+            stype = f"int{min(src_bits, 64)}_t"
+            self.line(self.wr(out, f"i2f{bits}(({stype}){self.rd(a[0])})"))
         elif o == "FLOAT2FLOAT":
             src_bits = a[0].size * 8
             if src_bits == bits:
                 self.line(self.wr(out, self.rd(a[0])))
+            elif bits == 64:
+                self.line(self.wr(out, f"f2f32_64((uint32_t)({self.rd(a[0])}))"))
             else:
-                self.line(self.wr(out, f"f2f{src_bits}_{bits}({self.rd(a[0])})"))
+                self.line(self.wr(out, f"f2f64_32((uint64_t)({self.rd(a[0])}))"))
         elif o == "FLOAT_ADD":
             self.line(self.wr(out, f"fadd{bits}({self.rd(a[0])}, {self.rd(a[1])})"))
         elif o == "FLOAT_SUB":
@@ -407,6 +426,23 @@ class Emitter:
             self.line(self.wr(op.out, f"neon_fmovdup128((unsigned __int128)({self.rd(a[1])}), {elem}u)"))
         elif name in ("fminnmv", "fmaxnmv"):
             self.line(self.wr(op.out, f"neon_{name}128((unsigned __int128)({self.rd(a[1])}), {elem}u)"))
+        elif name in ("umax", "umin", "sqadd", "uqadd", "sqsub", "uqsub", "uabd"):
+            self.line(self.wr(op.out, f"neon_{name}128((unsigned __int128)({self.rd(a[1])}), (unsigned __int128)({self.rd(a[2])}), {elem}u)"))
+        elif name in ("fmax", "fmin"):
+            fn = "neon_fmaxnm128" if name == "fmax" else "neon_fminnm128"
+            self.line(self.wr(op.out, f"{fn}((unsigned __int128)({self.rd(a[1])}), (unsigned __int128)({self.rd(a[2])}), {elem}u)"))
+        elif name == "ushl":
+            self.line(self.wr(op.out, f"neon_sshl128((unsigned __int128)({self.rd(a[1])}), (unsigned __int128)({self.rd(a[2])}), {elem}u)"))
+        elif name == "rev64":
+            self.line(self.wr(op.out, f"neon_rev64_128((unsigned __int128)({self.rd(a[1])}))"))
+        elif name in ("sqxtn", "sqxtun", "uqxtn"):
+            self.line(self.wr(op.out, f"neon_{name}128((unsigned __int128)({self.rd(a[2])}), {elem}u)"))
+        elif name in ("sqxtn2", "sqxtun2", "uqxtn2"):
+            self.line(self.wr(op.out, f"neon_{name}128((unsigned __int128)({self.rd(a[1])}), (unsigned __int128)({self.rd(a[2])}), {elem}u)"))
+        elif name in ("uaddlv", "saddlv", "smaxv", "sminv", "umaxv", "uminv"):
+            self.line(self.wr(op.out, f"neon_{name}128((unsigned __int128)({self.rd(a[1])}), {elem}u)"))
+        elif name == "tbl":
+            self.line(self.wr(op.out, f"neon_tbl128((unsigned __int128)({self.rd(a[1])}), (unsigned __int128)({self.rd(a[2])}), (unsigned __int128)({self.rd(a[3])}))"))
         else:
             self.line(f"/* TODO CALLOTHER NEON_{name}: not yet translated */")
             if op.out is not None:
@@ -687,6 +723,98 @@ static inline uint64_t neon_fmaxnmv128(unsigned __int128 a, uint32_t esz) {
     if (esz == 8) { double m = as_f64(neon_lane(a, 0, 8)); for (uint32_t i = 1; i < 2; i++) { double x = as_f64(neon_lane(a, i, 8)); if (x > m) m = x; } return as_u64(m); }
     float m = as_f32((uint32_t)neon_lane(a, 0, 4)); for (uint32_t i = 1; i < 4; i++) { float x = as_f32((uint32_t)neon_lane(a, i, 4)); if (x > m) m = x; } return as_u32(m);
 }
+static inline uint32_t popcnt32(uint32_t x) { return (uint32_t)__builtin_popcount(x); }
+static inline uint64_t popcnt64(uint64_t x) { return (uint64_t)__builtin_popcountll(x); }
+static inline uint32_t abs32(uint32_t x) { int32_t s = (int32_t)x; return (uint32_t)(s < 0 ? -(int64_t)s : s); }
+static inline int64_t neon_sx(unsigned __int128 v, uint32_t i, uint32_t esz) {
+    return (int64_t)(neon_lane(v, i, esz) << (64 - esz * 8)) >> (64 - esz * 8);
+}
+#define NEON_BINOP128(name, expr) \
+static inline unsigned __int128 name(unsigned __int128 a, unsigned __int128 b, uint32_t esz) { \
+    unsigned __int128 r = 0; uint32_t n = 16 / esz; \
+    for (uint32_t i = 0; i < n; i++) { uint64_t x = neon_lane(a, i, esz), y = neon_lane(b, i, esz); \
+        int64_t sx = neon_sx(a, i, esz), sy = neon_sx(b, i, esz); (void)x; (void)y; (void)sx; (void)sy; \
+        r = neon_setlane(r, i, esz, (uint64_t)(expr)); } return r; }
+NEON_BINOP128(neon_umax128, x > y ? x : y)
+NEON_BINOP128(neon_umin128, x < y ? x : y)
+NEON_BINOP128(neon_uabd128, x > y ? x - y : y - x)
+NEON_BINOP128(neon_sqadd128, sx + sy > (int64_t)((1ull << (esz * 8 - 1)) - 1) ? (int64_t)((1ull << (esz * 8 - 1)) - 1) : \
+    (sx + sy < -(int64_t)(1ull << (esz * 8 - 1)) ? -(int64_t)(1ull << (esz * 8 - 1)) : sx + sy))
+NEON_BINOP128(neon_uqadd128, x + y > (esz >= 8 ? ~0ull : ((1ull << (esz * 8)) - 1)) ? (esz >= 8 ? ~0ull : ((1ull << (esz * 8)) - 1)) : x + y)
+NEON_BINOP128(neon_sqsub128, sx - sy > (int64_t)((1ull << (esz * 8 - 1)) - 1) ? (int64_t)((1ull << (esz * 8 - 1)) - 1) : \
+    (sx - sy < -(int64_t)(1ull << (esz * 8 - 1)) ? -(int64_t)(1ull << (esz * 8 - 1)) : sx - sy))
+NEON_BINOP128(neon_uqsub128, x < y ? 0 : x - y)
+#undef NEON_BINOP128
+static inline unsigned __int128 neon_rev64_128(unsigned __int128 a) {
+    unsigned __int128 r = 0;
+    for (uint32_t half = 0; half < 2; half++) {
+        uint64_t w = (uint64_t)(a >> (half * 64));
+        uint64_t rev = __builtin_bswap64(w);
+        r |= (unsigned __int128)rev << (half * 64);
+    } return r;
+}
+static inline uint64_t neon_uaddlv128(unsigned __int128 a, uint32_t esz) {
+    uint64_t s = 0; for (uint32_t i = 0; i < 16 / esz; i++) s += neon_lane(a, i, esz); return s;
+}
+static inline uint64_t neon_saddlv128(unsigned __int128 a, uint32_t esz) {
+    int64_t s = 0; for (uint32_t i = 0; i < 16 / esz; i++) s += neon_sx(a, i, esz); return (uint64_t)s;
+}
+#define NEON_REDUCE128(name, init, cmp) \
+static inline uint64_t name(unsigned __int128 a, uint32_t esz) { \
+    uint64_t m = neon_lane(a, 0, esz); int64_t sm = neon_sx(a, 0, esz); \
+    for (uint32_t i = 1; i < 16 / esz; i++) { uint64_t x = neon_lane(a, i, esz); int64_t sx = neon_sx(a, i, esz); \
+        if (cmp) { m = x; sm = sx; } } (void)sm; return m; }
+static inline uint64_t neon_umaxv128(unsigned __int128 a, uint32_t esz) {
+    uint64_t m = neon_lane(a, 0, esz);
+    for (uint32_t i = 1; i < 16 / esz; i++) { uint64_t x = neon_lane(a, i, esz); if (x > m) m = x; } return m;
+}
+static inline uint64_t neon_uminv128(unsigned __int128 a, uint32_t esz) {
+    uint64_t m = neon_lane(a, 0, esz);
+    for (uint32_t i = 1; i < 16 / esz; i++) { uint64_t x = neon_lane(a, i, esz); if (x < m) m = x; } return m;
+}
+static inline uint64_t neon_smaxv128(unsigned __int128 a, uint32_t esz) {
+    int64_t m = neon_sx(a, 0, esz);
+    for (uint32_t i = 1; i < 16 / esz; i++) { int64_t x = neon_sx(a, i, esz); if (x > m) m = x; } return (uint64_t)m;
+}
+static inline uint64_t neon_sminv128(unsigned __int128 a, uint32_t esz) {
+    int64_t m = neon_sx(a, 0, esz);
+    for (uint32_t i = 1; i < 16 / esz; i++) { int64_t x = neon_sx(a, i, esz); if (x < m) m = x; } return (uint64_t)m;
+}
+#undef NEON_REDUCE128
+static inline unsigned __int128 neon_narrow128(unsigned __int128 a, uint32_t esz, int src_signed, int dst_signed) {
+    unsigned __int128 r = 0; uint32_t ssz = esz * 2; uint32_t n = 16 / ssz;
+    uint64_t dmax = esz >= 8 ? ~0ull : ((1ull << (esz * 8)) - 1);
+    int64_t smax = (int64_t)((1ull << (esz * 8 - 1)) - 1), smin = -(int64_t)(1ull << (esz * 8 - 1));
+    for (uint32_t i = 0; i < n; i++) {
+        uint64_t v;
+        if (src_signed) {
+            int64_t x = neon_sx(a, i, ssz);
+            if (dst_signed) v = (uint64_t)(x > smax ? smax : (x < smin ? smin : x));
+            else v = (uint64_t)(x < 0 ? 0 : (x > (int64_t)dmax ? (int64_t)dmax : x));
+        } else {
+            uint64_t x = neon_lane(a, i, ssz);
+            v = dst_signed ? (x > (uint64_t)smax ? (uint64_t)smax : x) : (x > dmax ? dmax : x);
+        }
+        r = neon_setlane(r, i, esz, v);
+    } return r;
+}
+static inline unsigned __int128 neon_sqxtn128(unsigned __int128 a, uint32_t esz) { return neon_narrow128(a, esz, 1, 1); }
+static inline unsigned __int128 neon_sqxtun128(unsigned __int128 a, uint32_t esz) { return neon_narrow128(a, esz, 1, 0); }
+static inline unsigned __int128 neon_uqxtn128(unsigned __int128 a, uint32_t esz) { return neon_narrow128(a, esz, 0, 0); }
+#define NEON_XTN2(name, fn) \
+static inline unsigned __int128 name(unsigned __int128 oldv, unsigned __int128 a, uint32_t esz) { \
+    return (oldv & (unsigned __int128)0xffffffffffffffffull) | (fn(a, esz) << 64); }
+NEON_XTN2(neon_sqxtn2_128, neon_sqxtn128)
+NEON_XTN2(neon_sqxtun2_128, neon_sqxtun128)
+NEON_XTN2(neon_uqxtn2_128, neon_uqxtn128)
+#undef NEON_XTN2
+static inline unsigned __int128 neon_tbl128(unsigned __int128 tbl, unsigned __int128 idx1, unsigned __int128 idx2) {
+    unsigned __int128 r = 0; /* single-register table form; TODO multi-reg tables */
+    for (uint32_t i = 0; i < 16; i++) {
+        uint64_t idx = i < 8 ? neon_lane(idx1, i, 1) : neon_lane(idx2, i - 8, 1);
+        r = neon_setlane(r, i, 1, idx < 16 ? neon_lane(tbl, (uint32_t)idx, 1) : 0);
+    } return r;
+}
 """
 
 
@@ -698,6 +826,7 @@ def main() -> int:
     ap.add_argument("--closure", action="store_true")
     ap.add_argument("--plt-start", type=lambda x: int(x, 0), default=0)
     ap.add_argument("--plt-end", type=lambda x: int(x, 0), default=0)
+    ap.add_argument("--plt-defs", help="file of 'plt defval' hex pairs (tools/gen_plt_map.py arg2)")
     args = ap.parse_args()
 
     _header, funcs = parse(Path(args.tsv))
@@ -714,8 +843,12 @@ def main() -> int:
         return 2
 
     f = matches[0]
-    global PLT_START, PLT_END, IMAGE_BASE
+    global PLT_START, PLT_END, IMAGE_BASE, PLT_DEFS
     PLT_START, PLT_END = args.plt_start, args.plt_end
+    if args.plt_defs:
+        for line in Path(args.plt_defs).read_text().splitlines():
+            a, b = line.split()
+            PLT_DEFS[int(a, 16)] = int(b, 16)
     image_base = int(_header[1], 16) if _header and len(_header) > 1 else 0x100000
     IMAGE_BASE = image_base
     if args.closure:

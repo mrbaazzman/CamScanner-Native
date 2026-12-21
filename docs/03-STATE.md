@@ -16,11 +16,24 @@ libmagicenhancer 935 funcs / 240k ops; libpagescanner 5,668 funcs / 2.1M ops.
   over the relocated guest image, output bit-exact vs FIPS-197 AES-128 key expansion
   (16/16 words, rounds=10). `deshadowBitmap` closure (39 funcs) compiles clean.
 
-## Phase 3 (next)
-- `runtime/dispatch_aarch64.c`: call_import/call_indirect via rela.plt map
-  (tools/gen_plt_map.py), init_array runners, guest TLS block for tpidr_el0.
-- imports_table: AndroidBitmap_* (buffer tokens), __android_log, libc/libm host forwards,
-  libc++ guest-layout shims, cv::* via PC OpenCV conversion (check Android OpenCV version
-  in libopencv.so vs PC Mat layout first), CVNN interpreter (libCVNN.so recomp or shim).
-- libpagescanner roots: find its JNI entries in dump, same closure+compile pass.
+## Phase 3 (done)
+- `tools/gen_plt_map.py` -> `runtime/plt_map_<lib>.h` (plt, symbol, defval) + plt-defs file.
+- `runtime/dispatch_aarch64.c`: call_import resolves PLT -> defined-symbol redirect
+  (call_target) or host shim: AndroidBitmap_* (guest-arena bitmap registry +
+  cs_register_bitmap/cs_bitmap_copyback), __android_log, guest-arena malloc/free,
+  libc string/mem + libm forwards, pthread no-ops/pthread_once, clock_gettime.
+  Unknown imports (cv::/MNN/CVNN/libc++) abort with symbol name (Phase 4).
+- Emitter follows same-lib PLT defs in closures (--plt-defs); POPCOUNT + remaining
+  NEON userops (saturating/narrowing/rev64/tbl/reductions) implemented;
+  9-byte varnode fixes (int72_t/mask literals).
+- Verified: dispatch unit test ALL OK (lockPixels copy, malloc, memcpy, AES PLT redirect);
+  pagescanner ScanImgPNew closure (1,060 funcs) and magic deshadowBitmap (121 funcs) compile clean.
+- Note: every JNI root still needs 44-116 cv/MNN/CVNN undefs at runtime — Phase 4 is
+  the cv::Mat shim boundary (check Android OpenCV version in libopencv.so vs PC OpenCV layout).
+
+## Phase 4 (next)
+- cv::* shim layer over PC OpenCV with guest-layout cv::Mat conversion; start with the
+  ~64 cv imports of libmagicenhancer (Mat ctor/zeros/create/GaussianBlur/findContours/...).
+- MNN/CVNN interpreter shim or recompile libCVNN.so; model_cipher model extraction.
+- libc++ guest-layout shims for std::string/vector/map used across the boundary.
 - PC front-end: call recompiled deshadow/scan roots from CamScannerPC GUI (../CamScannerPC).
