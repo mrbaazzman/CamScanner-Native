@@ -183,6 +183,176 @@ int main(int argc, char **argv) {
         CHECK(rx == 1 && ry == 2 && rw == 4 && rh == 7, msg);
     }
 
+    /* 7. findContours RETR_EXTERNAL+SIMPLE on filled rect */
+    {
+        uint8_t imgpx[25] = {0};
+        for (int y = 1; y <= 3; y++) for (int x = 1; x <= 3; x++) imgpx[y*5+x] = 255;
+        uint64_t im = make_mat(5, 5, 0, imgpx);
+        uint64_t vecobj = cs_guest_alloc(24, 16); memset(mem + vecobj, 0, 24);
+        uint64_t cwrap = cs_guest_alloc(24, 16); memset(mem + cwrap, 0, 24);
+        *(int32_t *)(mem + cwrap) = 5 << 16; *(uint64_t *)(mem + cwrap + 8) = vecobj;
+        uint64_t hier = cs_guest_alloc(96, 16); memset(mem + hier, 0, 96);
+        memset(&cpu, 0, sizeof cpu); cpu.sp = mem_size - 0x1000;
+        cpu.x[0] = wrap(im); cpu.x[1] = cwrap; cpu.x[2] = wrap(hier);
+        cpu.x[3] = 0; cpu.x[4] = 2; cpu.x[5] = 0;
+        call_import(&cpu, mem, plt_of("_ZN2cv12findContoursERKNS_17_InputOutputArrayERKNS_12_OutputArrayEiiNS_6Point_IiEE"));
+        uint64_t b = *(uint64_t *)(mem + vecobj), e = *(uint64_t *)(mem + vecobj + 8);
+        int nc = (int)((e - b) / 24);
+        int okc = 0;
+        if (nc == 1) {
+            uint64_t ib = *(uint64_t *)(mem + b), ie = *(uint64_t *)(mem + b + 8);
+            int np = (int)((ie - ib) / 8);
+            if (np == 4) {
+                int corners[4][2] = {{1,1},{3,1},{3,3},{1,3}};
+                int found[4] = {0,0,0,0};
+                for (int i = 0; i < np; i++) {
+                    int px = *(int32_t *)(mem + ib + i * 8), py = *(int32_t *)(mem + ib + i * 8 + 4);
+                    for (int k = 0; k < 4; k++) if (px == corners[k][0] && py == corners[k][1]) found[k] = 1;
+                }
+                okc = found[0] && found[1] && found[2] && found[3];
+            }
+        }
+        char msg[128];
+        snprintf(msg, sizeof msg, "findContours EXTERNAL/SIMPLE rect (count=%d)", nc);
+        CHECK(okc, msg);
+    }
+
+    /* 8. findContours RETR_TREE donut: outer + hole hierarchy */
+    {
+        uint8_t imgpx[49] = {0};
+        for (int y = 1; y <= 5; y++)
+            for (int x = 1; x <= 5; x++)
+                if (!(x >= 2 && x <= 4 && y >= 2 && y <= 4)) imgpx[y*7+x] = 255;
+        uint64_t im = make_mat(7, 7, 0, imgpx);
+        uint64_t vecobj = cs_guest_alloc(24, 16); memset(mem + vecobj, 0, 24);
+        uint64_t cwrap = cs_guest_alloc(24, 16); memset(mem + cwrap, 0, 24);
+        *(int32_t *)(mem + cwrap) = 5 << 16; *(uint64_t *)(mem + cwrap + 8) = vecobj;
+        uint64_t hier = cs_guest_alloc(96, 16); memset(mem + hier, 0, 96);
+        memset(&cpu, 0, sizeof cpu); cpu.sp = mem_size - 0x1000;
+        cpu.x[0] = wrap(im); cpu.x[1] = cwrap; cpu.x[2] = wrap(hier);
+        cpu.x[3] = 4; cpu.x[4] = 1; cpu.x[5] = 0;
+        call_import(&cpu, mem, plt_of("_ZN2cv12findContoursERKNS_17_InputOutputArrayERKNS_12_OutputArrayEiiNS_6Point_IiEE"));
+        uint64_t b = *(uint64_t *)(mem + vecobj), e = *(uint64_t *)(mem + vecobj + 8);
+        int nc = (int)((e - b) / 24);
+        TMat *hm = (TMat *)(mem + hier);
+        int okh = 0;
+        if (nc == 2 && hm->rows == 2 && hm->cols == 4) {
+            int32_t *h = (int32_t *)(mem + hm->data);
+            /* row0: next,prev,child,parent ; expect child=1 parent=-1 / parent=0 */
+            okh = h[2] == 1 && h[3] == -1 && h[4 + 3] == 0 && h[4 + 2] == -1;
+            if (!okh) {
+                char msg[160];
+                snprintf(msg, sizeof msg, "hierarchy rows: [%d %d %d %d] [%d %d %d %d]",
+                         h[0],h[1],h[2],h[3],h[4],h[5],h[6],h[7]);
+                printf("  %s\n", msg);
+            }
+        }
+        char msg[128];
+        snprintf(msg, sizeof msg, "findContours TREE donut (count=%d)", nc);
+        CHECK(nc == 2 && okh, msg);
+    }
+
+    /* 9. floodFill with mask */
+    {
+        uint8_t imgpx[25];
+        for (int y = 0; y < 5; y++)
+            for (int x = 0; x < 5; x++)
+                imgpx[y*5+x] = (x == 0 || y == 0 || x == 4 || y == 4) ? 20 : 10;
+        uint64_t im = make_mat(5, 5, 0, imgpx);
+        uint64_t mask = make_mat(7, 7, 0, NULL);
+        memset(mem + ((TMat *)(mem + mask))->data, 0, 49);
+        uint64_t rect = cs_guest_alloc(16, 16);
+        uint64_t newval = cs_guest_alloc(32, 16), lo = cs_guest_alloc(32, 16), up = cs_guest_alloc(32, 16);
+        double nv = 99, z = 0;
+        memcpy(mem + newval, &nv, 8); memcpy(mem + newval + 8, &z, 8); memcpy(mem + newval + 16, &z, 8); memcpy(mem + newval + 24, &z, 8);
+        memset(mem + lo, 0, 32); memset(mem + up, 0, 32);
+        memset(&cpu, 0, sizeof cpu); cpu.sp = mem_size - 0x1000;
+        cpu.x[0] = wrap(im); cpu.x[1] = wrap(mask);
+        cpu.x[2] = 2 | ((uint64_t)2 << 32);
+        cpu.x[3] = newval; cpu.x[4] = rect; cpu.x[5] = lo; cpu.x[6] = up; cpu.x[7] = 4;
+        call_import(&cpu, mem, plt_of("_ZN2cv9floodFillERKNS_17_InputOutputArrayES2_NS_6Point_IiEENS_7Scalar_IdEEPNS_5Rect_IiEES6_S6_i"));
+        TMat *im2 = (TMat *)(mem + im), *mm = (TMat *)(mem + mask);
+        int center = mem[im2->data + 2 * im2->step_buf[0] + 2 * im2->step_buf[1]];
+        int border = mem[im2->data];
+        int mval = mem[mm->data + 3 * mm->step_buf[0] + 3 * mm->step_buf[1]];
+        int rx = *(int32_t *)(mem + rect), ry = *(int32_t *)(mem + rect + 4);
+        int rw = *(int32_t *)(mem + rect + 8), rh = *(int32_t *)(mem + rect + 12);
+        char msg[160];
+        snprintf(msg, sizeof msg, "floodFill count=%lld rect=(%d,%d,%d,%d) center=%d border=%d mask=%d",
+                 (long long)cpu.x[0], rx, ry, rw, rh, center, border, mval);
+        CHECK(cpu.x[0] == 9 && rx == 1 && ry == 1 && rw == 3 && rh == 3 && center == 99 && border == 20 && mval == 255, msg);
+    }
+
+    /* 10. inpaint masked center */
+    {
+        uint8_t srcpx[9] = {0,1,2,3,9,5,6,7,8};
+        uint8_t mpx[9] = {0,0,0,0,255,0,0,0,0};
+        uint64_t im = make_mat(3, 3, 0, srcpx);
+        uint64_t mk = make_mat(3, 3, 0, mpx);
+        uint64_t dst = cs_guest_alloc(96, 16); memset(mem + dst, 0, 96);
+        memset(&cpu, 0, sizeof cpu); cpu.sp = mem_size - 0x1000;
+        cpu.x[0] = wrap(im); cpu.x[1] = wrap(mk); cpu.x[2] = wrap(dst);
+        { double r = 3; uint64_t u; memcpy(&u, &r, 8); cpu_set_d(&cpu, 0, u); }
+        cpu.x[3] = 0;
+        call_import(&cpu, mem, plt_of("_ZN2cv7inpaintERKNS_11_InputArrayES2_RKNS_12_OutputArrayEdi"));
+        TMat *dm = (TMat *)(mem + dst);
+        int center = mem[dm->data + dm->step_buf[0] + dm->step_buf[1]];
+        char msg[96];
+        snprintf(msg, sizeof msg, "inpaint center=%d exp 4", center);
+        CHECK(center == 4, msg);
+    }
+
+    /* 11. SVD of [[3,0],[0,2],[0,0]] */
+    {
+        double avals[6] = {3,0, 0,2, 0,0};
+        uint64_t am = make_mat(3, 2, 6, avals); /* CV_64FC1 */
+        uint64_t wh = cs_guest_alloc(96, 16), uh = cs_guest_alloc(96, 16), vh = cs_guest_alloc(96, 16);
+        memset(mem + wh, 0, 96); memset(mem + uh, 0, 96); memset(mem + vh, 0, 96);
+        memset(&cpu, 0, sizeof cpu); cpu.sp = mem_size - 0x1000;
+        cpu.x[0] = wrap(am); cpu.x[1] = wrap(wh); cpu.x[2] = wrap(uh); cpu.x[3] = wrap(vh); cpu.x[4] = 0;
+        call_import(&cpu, mem, plt_of("_ZN2cv3SVD7computeERKNS_11_InputArrayERKNS_12_OutputArrayES6_S6_i"));
+        TMat *wm = (TMat *)(mem + wh);
+        double s0 = wm->data ? *(double *)(mem + wm->data) : -1;
+        double s1 = wm->data ? *(double *)(mem + wm->data + wm->step_buf[1]) : -1;
+        char msg[128];
+        snprintf(msg, sizeof msg, "SVD singular values %.3f %.3f exp 3,2", s0, s1);
+        CHECK(fabs(s0 - 3) < 1e-9 && fabs(s1 - 2) < 1e-9, msg);
+    }
+
+    /* 12. imwrite PNG -> imread roundtrip */
+    {
+        uint8_t px[12] = {255,0,0, 0,255,0, 0,0,255, 255,255,255};
+        uint64_t im = make_mat(2, 2, 16, px);
+        const char *path = "build/imwrite_test.png";
+        uint64_t cstr = cs_guest_alloc(strlen(path) + 1, 16);
+        memcpy(mem + cstr, path, strlen(path) + 1);
+        uint64_t strobj = cs_guest_alloc(16, 16);
+        *(uint64_t *)(mem + strobj) = cstr;
+        *(uint64_t *)(mem + strobj + 8) = strlen(path);
+        uint64_t params = cs_guest_alloc(8, 16);
+        *(int32_t *)(mem + params) = 16; *(int32_t *)(mem + params + 4) = 6;
+        uint64_t vec = cs_guest_alloc(24, 16);
+        *(uint64_t *)(mem + vec) = params;
+        *(uint64_t *)(mem + vec + 8) = params + 8;
+        *(uint64_t *)(mem + vec + 16) = params + 8;
+        memset(&cpu, 0, sizeof cpu); cpu.sp = mem_size - 0x1000;
+        cpu.x[0] = strobj; cpu.x[1] = wrap(im); cpu.x[2] = vec;
+        call_import(&cpu, mem, plt_of("_ZN2cv7imwriteERKNS_6StringERKNS_11_InputArrayERKNSt6__ndk16vectorIiNS6_9allocatorIiEEEE"));
+        int wrok = cpu.x[0] == 1;
+        uint64_t rhdr = cs_guest_alloc(96, 16); memset(mem + rhdr, 0, 96);
+        memset(&cpu, 0, sizeof cpu); cpu.sp = mem_size - 0x1000;
+        cpu.x[0] = strobj; cpu.x[1] = (uint64_t)-1; cpu.x[8] = rhdr;
+        call_import(&cpu, mem, plt_of("_ZN2cv6imreadERKNS_6StringEi"));
+        TMat *rm = (TMat *)(mem + rhdr);
+        int okp = 0;
+        if (rm->data && rm->rows == 2 && rm->cols == 2)
+            okp = memcmp(mem + rm->data, px, 12) == 0;
+        char msg[128];
+        snprintf(msg, sizeof msg, "imwrite/imread PNG roundtrip (wrok=%d rows=%d cols=%d data=%llx)",
+                 wrok, rm->rows, rm->cols, (unsigned long long)rm->data);
+        CHECK(wrok && okp, msg);
+    }
+
     printf(failures ? "CV SHIM TEST FAILED (%d)\n" : "CV SHIM TEST ALL OK\n", failures);
     return failures ? 1 : 0;
 }

@@ -7,6 +7,10 @@
  * the virtual unmap (arena leak instead of crash); addref stays consistent.
  * Phase 4b (abort): findContours, inpaint, floodFill, SVD::compute, imread/imwrite.
  */
+#define STB_IMAGE_IMPLEMENTATION
+#include "third_party/stb_image.h"
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "third_party/stb_image_write.h"
 #include <float.h>
 #include <math.h>
 #include <stdio.h>
@@ -166,6 +170,16 @@ static void set_elem(GMat *m, int y, int x, int ch, double v) {
         default: { uint16_t u = double_to_half(v); memcpy(p, &u, 2); break; }
     }
 }
+
+/* Phase 4b op implementations (defined at end of file) */
+static int do_find_contours(Cpu *c);
+static int do_flood_fill(Cpu *c, int with_mask);
+static int do_inpaint(Cpu *c);
+static int do_svd_compute(Cpu *c);
+static int do_imread(Cpu *c);
+static int do_imwrite(Cpu *c);
+static void read_cvstring(uint64_t str_addr, char *buf, size_t bufsz);
+static void read_ndk_string(uint64_t str_addr, char *buf, size_t bufsz, size_t *out_len);
 
 static void read_scalar(uint64_t addr, double out[4]) {
     memcpy(out, cs_mem + addr, sizeof(double) * 4);
@@ -1072,10 +1086,90 @@ int cv_shim_handle(Cpu *c, const char *sym) {
     }
     if (S("_ZN2cv6String10deallocateEv")) return 1;
 
+    /* ----- Phase 4b ----- */
+    if (S("_ZN2cv12findContoursERKNS_17_InputOutputArrayERKNS_12_OutputArrayEiiNS_6Point_IiEE")) {
+        do_find_contours(c);
+        return 1;
+    }
+    if (S("_ZN2cv9floodFillERKNS_17_InputOutputArrayES2_NS_6Point_IiEENS_7Scalar_IdEEPNS_5Rect_IiEES6_S6_i")) {
+        do_flood_fill(c, 1);
+        return 1;
+    }
+    if (S("_ZN2cv9floodFillERKNS_17_InputOutputArrayENS_6Point_IiEENS_7Scalar_IdEEPNS_5Rect_IiEES6_S6_i")) {
+        do_flood_fill(c, 0);
+        return 1;
+    }
+    if (S("_ZN2cv7inpaintERKNS_11_InputArrayES2_RKNS_12_OutputArrayEdi")) {
+        do_inpaint(c);
+        return 1;
+    }
+    if (S("_ZN2cv3SVD7computeERKNS_11_InputArrayERKNS_12_OutputArrayES6_S6_i")) {
+        do_svd_compute(c);
+        return 1;
+    }
+    if (S("_ZN2cv6imreadERKNS_6StringEi")) {
+        do_imread(c);
+        return 1;
+    }
+    if (S("_ZN2cv7imwriteERKNS_6StringERKNS_11_InputArrayERKNSt6__ndk16vectorIiNS6_9allocatorIiEEEE")) {
+        do_imwrite(c);
+        return 1;
+    }
+    if (strncmp(sym, "_ZN2cv6StringC", 13) == 0) { /* ctors: (const char*) / copy / (std::string&) */
+        uint64_t dst = c->x[0];
+        char buf[1024];
+        if (strstr(sym, "EPKc")) {
+            const char *src = (const char *)(cs_mem + c->x[1]);
+            size_t n = strlen(src);
+            uint64_t p = cs_guest_alloc(n + 1, 16);
+            memcpy(cs_mem + p, src, n + 1);
+            *(uint64_t *)(cs_mem + dst) = p;
+            *(uint64_t *)(cs_mem + dst + 8) = n;
+        } else if (strstr(sym, "ERKS0_")) {
+            uint64_t sp = *(uint64_t *)(cs_mem + c->x[1]);
+            uint64_t sl = *(uint64_t *)(cs_mem + c->x[1] + 8);
+            uint64_t p = cs_guest_alloc(sl + 1, 16);
+            memcpy(cs_mem + p, cs_mem + sp, (size_t)sl);
+            *(uint64_t *)(cs_mem + dst) = p;
+            *(uint64_t *)(cs_mem + dst + 8) = sl;
+        } else if (strstr(sym, "ERKNSt6__ndk1")) {
+            read_ndk_string(c->x[1], buf, sizeof buf, NULL);
+            size_t n = strlen(buf);
+            uint64_t p = cs_guest_alloc(n + 1, 16);
+            memcpy(cs_mem + p, buf, n + 1);
+            *(uint64_t *)(cs_mem + dst) = p;
+            *(uint64_t *)(cs_mem + dst + 8) = n;
+        } else { fprintf(stderr, "[cv] String ctor variant unsupported: %s\n", sym); abort(); }
+        return 1;
+    }
+    if (strncmp(sym, "_ZN2cv6StringD", 13) == 0) return 1; /* dtor: leak */
+
     fprintf(stderr, "[cv] unimplemented import (Phase 4b): %s\n", sym);
     abort();
     return 1;
 #undef S
+}
+
+static void read_cvstring(uint64_t str_addr, char *buf, size_t bufsz) {
+    uint64_t p = *(uint64_t *)(cs_mem + str_addr);
+    size_t n = 0;
+    if (p && p < guest_mem_size)
+        while (n + 1 < bufsz && cs_mem[p + n]) { buf[n] = (char)cs_mem[p + n]; n++; }
+    buf[n] = 0;
+}
+
+/* libc++ basic_string layout: word0 LSB=0 -> SSO (len=w0>>1, data=addr+1);
+ * LSB=1 -> long (cap=w0&~1, size@+8, data ptr@+16). */
+static void read_ndk_string(uint64_t a, char *buf, size_t bufsz, size_t *out_len) {
+    uint64_t w0 = *(uint64_t *)(cs_mem + a);
+    const char *src;
+    size_t n;
+    if ((w0 & 1) == 0) { n = w0 >> 1; src = (const char *)(cs_mem + a + 1); }
+    else { n = (size_t)*(uint64_t *)(cs_mem + a + 8); src = (const char *)(cs_mem + *(uint64_t *)(cs_mem + a + 16)); }
+    if (n >= bufsz) n = bufsz - 1;
+    memcpy(buf, src, n);
+    buf[n] = 0;
+    if (out_len) *out_len = n;
 }
 
 /* ===================== op implementations (Phase 4a) ===================== */
@@ -1571,5 +1665,660 @@ void cv_min_area_rect(GMat *s, uint64_t sret) {
     out[0] = (float)best_cx; out[1] = (float)best_cy;
     out[2] = (float)best_w; out[3] = (float)best_h; out[4] = (float)best_ang;
     free(pts); free(hull);
+}
+
+/* ===================== Phase 4b ops ===================== */
+
+typedef struct { int x, y; } IPt;
+static const int MDX[8] = {1,1,0,-1,-1,-1,0,1};   /* E,SE,S,SW,W,NW,N,NE (screen-clockwise) */
+static const int MDY[8] = {0,1,1,1,0,-1,-1,-1};
+
+/* Moore-Neighbor trace with Jacob stopping. pred via label array == target. */
+static IPt *moore_trace(const int *lab, int cols, int rows, int target,
+                        int sx, int sy, int init_dir, int *out_n) {
+    int cap = 64, n = 0;
+    IPt *pts = malloc(sizeof(IPt) * cap);
+    int px = sx, py = sy;
+    int bx = sx + MDX[init_dir], by = sy + MDY[init_dir];
+    int ibx = bx, iby = by;
+    pts[n++] = (IPt){px, py};
+    long guard = 64L * rows * cols + 64;
+    while (guard-- > 0) {
+        int bd = -1;
+        for (int d = 0; d < 8; d++)
+            if (px + MDX[d] == bx && py + MDY[d] == by) { bd = d; break; }
+        if (bd < 0) break;
+        int found = -1, last_bg = bd;
+        for (int k = 0; k < 8; k++) {
+            int d = (bd + k) & 7;
+            int nx = px + MDX[d], ny = py + MDY[d];
+            if (nx >= 0 && ny >= 0 && nx < cols && ny < rows && lab[(size_t)ny * cols + nx] == target) {
+                found = d; break;
+            }
+            last_bg = d;
+        }
+        if (found < 0) break;
+        int nx = px + MDX[found], ny = py + MDY[found];
+        int nbx = px + MDX[last_bg], nby = py + MDY[last_bg];
+        if (nx == sx && ny == sy && nbx == ibx && nby == iby) break;
+        if (n == cap) { cap *= 2; pts = realloc(pts, sizeof(IPt) * cap); }
+        pts[n++] = (IPt){nx, ny};
+        px = nx; py = ny; bx = nbx; by = nby;
+    }
+    *out_n = n;
+    return pts;
+}
+
+static IPt *approx_simple(IPt *pts, int n, int *out_n) {
+    if (n <= 2) { *out_n = n; return pts; }
+    IPt *out = malloc(sizeof(IPt) * n);
+    int m = 0;
+    for (int i = 0; i < n; i++) {
+        IPt p0 = pts[(i + n - 1) % n], p1 = pts[i], p2 = pts[(i + 1) % n];
+        int dx1 = p1.x - p0.x, dy1 = p1.y - p0.y;
+        int dx2 = p2.x - p1.x, dy2 = p2.y - p1.y;
+        int cross = dx1 * dy2 - dy1 * dx2;
+        int dot = dx1 * dx2 + dy1 * dy2;
+        if (cross == 0 && dot > 0) continue; /* collinear straight-through */
+        out[m++] = p1;
+    }
+    if (m == 0) { memcpy(out, pts, sizeof(IPt) * n); m = n; }
+    free(pts);
+    *out_n = m;
+    return out;
+}
+
+typedef struct {
+    IPt *pts; int n;
+    int kind;          /* 0 = outer (fg), 1 = hole */
+    int fg_comp, bg_comp;
+    int sort_y, sort_x;
+    int parent_node;   /* unified node parent (-1 root) */
+    int depth;
+} Contour;
+
+static int cmp_contour(const void *a, const void *b) {
+    const Contour *ca = a, *cb = b;
+    if (ca->sort_y != cb->sort_y) return ca->sort_y - cb->sort_y;
+    return ca->sort_x - cb->sort_x;
+}
+
+static int do_find_contours(Cpu *c) {
+    GMat *s = gm(unwrap(c->x[0], "findContours image"));
+    int rows = s->rows, cols = s->cols;
+    int mode = (int32_t)(uint32_t)c->x[3];
+    int method = (int32_t)(uint32_t)c->x[4];
+    int offx = (int32_t)(uint32_t)c->x[5], offy = (int32_t)(uint32_t)(c->x[5] >> 32);
+    int N = rows * cols;
+    /* label fg (8-conn) and bg (4-conn) */
+    int *fg = calloc(N > 0 ? N : 1, sizeof(int)), *bg = calloc(N > 0 ? N : 1, sizeof(int));
+    int *queue = malloc(sizeof(int) * (N > 0 ? N : 1));
+    int nfg = 0, nbg = 0, outer_bg = -1;
+    const int d8x[8] = {1,-1,0,0,1,1,-1,-1}, d8y[8] = {0,0,1,-1,1,-1,1,-1};
+    const int d4x[4] = {1,-1,0,0}, d4y[4] = {0,0,1,-1};
+    for (int y = 0; y < rows; y++)
+        for (int x = 0; x < cols; x++) {
+            size_t idx = (size_t)y * cols + x;
+            int isfg = get_elem(s, y, x, 0) != 0;
+            if (isfg && !fg[idx]) {
+                nfg++;
+                int qh = 0, qt = 0;
+                queue[qt++] = (int)idx; fg[idx] = nfg;
+                while (qh < qt) {
+                    int cur = queue[qh++], cx = cur % cols, cy = cur / cols;
+                    for (int k = 0; k < 8; k++) {
+                        int nx = cx + d8x[k], ny = cy + d8y[k];
+                        if (nx < 0 || ny < 0 || nx >= cols || ny >= rows) continue;
+                        size_t ni = (size_t)ny * cols + nx;
+                        if (!fg[ni] && get_elem(s, ny, nx, 0) != 0) { fg[ni] = nfg; queue[qt++] = (int)ni; }
+                    }
+                }
+            } else if (!isfg && !bg[idx]) {
+                nbg++;
+                int qh = 0, qt = 0;
+                queue[qt++] = (int)idx; bg[idx] = nbg;
+                while (qh < qt) {
+                    int cur = queue[qh++], cx = cur % cols, cy = cur / cols;
+                    for (int k = 0; k < 4; k++) {
+                        int nx = cx + d4x[k], ny = cy + d4y[k];
+                        if (nx < 0 || ny < 0 || nx >= cols || ny >= rows) continue;
+                        size_t ni = (size_t)ny * cols + nx;
+                        if (!bg[ni] && get_elem(s, ny, nx, 0) == 0) { bg[ni] = nbg; queue[qt++] = (int)ni; }
+                    }
+                }
+            }
+        }
+    for (int x = 0; x < cols; x++) {
+        if (bg[x]) outer_bg = bg[x];
+        if (bg[(size_t)(rows - 1) * cols + x]) outer_bg = bg[(size_t)(rows - 1) * cols + x];
+    }
+    for (int y = 0; y < rows; y++) {
+        if (bg[(size_t)y * cols]) outer_bg = bg[(size_t)y * cols];
+        if (bg[(size_t)y * cols + cols - 1]) outer_bg = bg[(size_t)y * cols + cols - 1];
+    }
+    /* unified nodes: 0..nfg-1 fg, nfg..nfg+nbg-1 bg; root = outer bg node or virtual */
+    int nnodes = nfg + nbg;
+    int *node_parent = malloc(sizeof(int) * (nnodes > 0 ? nnodes : 1));
+    int *node_depth = calloc(nnodes > 0 ? nnodes : 1, sizeof(int));
+    char *node_seen = calloc(nnodes > 0 ? nnodes : 1, 1);
+    int root_node = outer_bg > 0 ? (nfg + outer_bg - 1) : -1;
+    /* adjacency via BFS over component graph built on the fly */
+    if (root_node >= 0) { node_parent[root_node] = -2; node_depth[root_node] = 0; node_seen[root_node] = 1; }
+    int *stack = malloc(sizeof(int) * (nnodes + 1));
+    int sp = 0;
+    if (root_node >= 0) stack[sp++] = root_node;
+    else {
+        /* virtual root: all fg comps touching border are depth 1 (handled via neighbors below);
+           seed BFS with bg comps adjacent to border fg by marking fg border comps depth1 */
+        for (int y = 0; y < rows; y++)
+            for (int x = 0; x < cols; x += cols - 1 > 0 ? cols - 1 : 0) {
+                int f = fg[(size_t)y * cols + x];
+                if (f && !node_seen[f - 1]) { node_seen[f - 1] = 1; node_parent[f - 1] = -1; node_depth[f - 1] = 1; stack[sp++] = f - 1; }
+            }
+        for (int x = 0; x < cols; x++) {
+            int f1 = fg[x], f2 = rows ? fg[(size_t)(rows - 1) * cols + x] : 0;
+            if (f1 && !node_seen[f1 - 1]) { node_seen[f1 - 1] = 1; node_parent[f1 - 1] = -1; node_depth[f1 - 1] = 1; stack[sp++] = f1 - 1; }
+            if (f2 && !node_seen[f2 - 1]) { node_seen[f2 - 1] = 1; node_parent[f2 - 1] = -1; node_depth[f2 - 1] = 1; stack[sp++] = f2 - 1; }
+        }
+        if (sp == 0 && nfg > 0) { /* single fg comp filling image without border bg */
+            node_seen[0] = 1; node_parent[0] = -1; node_depth[0] = 1; stack[sp++] = 0;
+        }
+    }
+    while (sp > 0) {
+        int node = stack[--sp];
+        int isfg_node = node < nfg;
+        int comp = isfg_node ? node + 1 : node - nfg + 1;
+        /* find neighbor comps by scanning pixels of this comp (recompute via label scan is O(N*nodes);
+           instead collect adjacency in one pass below) */
+        (void)isfg_node; (void)comp;
+        break; /* replaced by adjacency pass below */
+    }
+    /* adjacency lists */
+    int *fg_bg_first = NULL; (void)fg_bg_first;
+    typedef struct { int a, b; } Edge;
+    Edge *edges = malloc(sizeof(Edge) * (size_t)(N > 0 ? N : 1));
+    int nedge = 0;
+    for (int y = 0; y < rows; y++)
+        for (int x = 0; x < cols; x++) {
+            size_t idx = (size_t)y * cols + x;
+            if (fg[idx])
+                for (int k = 0; k < 4; k++) {
+                    int nx = x + d4x[k], ny = y + d4y[k];
+                    if (nx < 0 || ny < 0 || nx >= cols || ny >= rows) continue;
+                    int b = bg[(size_t)ny * cols + nx];
+                    if (b) { edges[nedge++] = (Edge){fg[idx] - 1, nfg + b - 1}; }
+                }
+        }
+    /* BFS/DFS from root(s) over edges */
+    if (root_node >= 0 && sp == 0) stack[sp++] = root_node;
+    while (sp > 0) {
+        int node = stack[--sp];
+        for (int i = 0; i < nedge; i++) {
+            int other = edges[i].a == node ? edges[i].b : edges[i].b == node ? edges[i].a : -1;
+            if (other >= 0 && !node_seen[other]) {
+                node_seen[other] = 1;
+                node_parent[other] = node;
+                node_depth[other] = node_depth[node] + 1;
+                stack[sp++] = other;
+            }
+        }
+    }
+    /* unreached nodes (shouldn't happen): parent -1 depth 1 */
+    for (int i = 0; i < nnodes; i++)
+        if (!node_seen[i]) { node_seen[i] = 1; node_parent[i] = -1; node_depth[i] = (i < nfg) ? 1 : 2; }
+    /* build contours */
+    Contour *conts = malloc(sizeof(Contour) * (size_t)(nfg + nbg + 1));
+    int ncont = 0;
+    for (int f = 1; f <= nfg; f++) {
+        int sx = -1, sy = -1;
+        for (size_t i = 0; i < (size_t)N && sx < 0; i++)
+            if (fg[i] == f) { sx = (int)(i % cols); sy = (int)(i / cols); }
+        if (sx < 0) continue;
+        int npts;
+        IPt *pts = moore_trace(fg, cols, rows, f, sx, sy, 4 /*W*/, &npts);
+        if (method == 2) pts = approx_simple(pts, npts, &npts);
+        conts[ncont++] = (Contour){pts, npts, 0, f, 0, sy, sx, (f - 1 < nnodes ? node_parent[f - 1] : -1),
+                                   (f - 1 < nnodes ? node_depth[f - 1] : 1)};
+    }
+    for (int b = 1; b <= nbg; b++) {
+        if (b == outer_bg) continue;
+        int hx = -1, hy = -1;
+        for (size_t i = 0; i < (size_t)N && hx < 0; i++)
+            if (bg[i] == b) { hx = (int)(i % cols); hy = (int)(i / cols); }
+        if (hx < 0 || hy == 0) continue;
+        int surrounding = fg[(size_t)(hy - 1) * cols + hx];
+        if (!surrounding) continue;
+        int npts;
+        IPt *pts = moore_trace(fg, cols, rows, surrounding, hx, hy - 1, 2 /*S*/, &npts);
+        if (method == 2) pts = approx_simple(pts, npts, &npts);
+        int bg_node = nfg + b - 1;
+        conts[ncont++] = (Contour){pts, npts, 1, surrounding, b, hy, hx,
+                                   bg_node < nnodes ? node_parent[bg_node] : -1,
+                                   bg_node < nnodes ? node_depth[bg_node] : 2};
+    }
+    /* map (kind,comp) -> contour index for hierarchy building */
+    qsort(conts, ncont, sizeof(Contour), cmp_contour);
+    /* tree parent contour index per contour (before mode filtering) */
+    int *tree_parent = malloc(sizeof(int) * (ncont > 0 ? ncont : 1));
+    for (int i = 0; i < ncont; i++) {
+        tree_parent[i] = -1;
+        if (conts[i].kind == 0) {
+            int pnode = conts[i].parent_node;
+            if (pnode >= nfg) { /* parent bg (non-root): its hole contour */
+                int b = pnode - nfg + 1;
+                for (int j = 0; j < ncont; j++)
+                    if (conts[j].kind == 1 && conts[j].bg_comp == b) { tree_parent[i] = j; break; }
+            }
+        } else {
+            for (int j = 0; j < ncont; j++)
+                if (conts[j].kind == 0 && conts[j].fg_comp == conts[i].fg_comp) { tree_parent[i] = j; break; }
+        }
+    }
+    /* mode filtering: keep[i], final_parent[i] in kept-index space */
+    char *keep = calloc(ncont > 0 ? ncont : 1, 1);
+    int *final_parent = malloc(sizeof(int) * (ncont > 0 ? ncont : 1));
+    for (int i = 0; i < ncont; i++) {
+        final_parent[i] = -1;
+        if (mode == 0) { /* RETR_EXTERNAL */
+            if (conts[i].kind == 0 && conts[i].depth == 1) keep[i] = 1;
+        } else if (mode == 2) { /* LIST */
+            keep[i] = 1;
+        } else if (mode == 3) { /* CCOMP */
+            keep[i] = 1;
+            if (conts[i].kind == 1) final_parent[i] = tree_parent[i];
+        } else if (mode == 4) { /* TREE */
+            keep[i] = 1;
+            final_parent[i] = tree_parent[i];
+        } else {
+            fprintf(stderr, "[cv] findContours mode %d unsupported (Phase 4b)\n", mode);
+            abort();
+        }
+    }
+    int *remap_idx = malloc(sizeof(int) * (ncont > 0 ? ncont : 1));
+    int kept = 0;
+    for (int i = 0; i < ncont; i++) remap_idx[i] = keep[i] ? kept++ : -1;
+    int *hier = calloc((size_t)(kept > 0 ? kept : 1) * 4, sizeof(int));
+    for (int i = 0; i < kept * 4; i++) hier[i] = -1;
+    /* next/prev among siblings (same final parent), child = first child */
+    for (int i = 0; i < ncont; i++) {
+        if (!keep[i]) continue;
+        int ni = remap_idx[i];
+        int fp = final_parent[i];
+        int nfp = (fp >= 0 && keep[fp]) ? remap_idx[fp] : -1;
+        if (nfp >= 0) hier[ni * 4 + 3] = nfp;
+        /* find previous sibling: largest kept index < ni with same final parent */
+        for (int j = i - 1; j >= 0; j--) {
+            if (!keep[j]) continue;
+            int fj = final_parent[j];
+            int nfj = (fj >= 0 && keep[fj]) ? remap_idx[fj] : -1;
+            if (nfj == nfp) {
+                hier[ni * 4 + 1] = remap_idx[j];
+                hier[remap_idx[j] * 4 + 0] = ni;
+                break;
+            }
+        }
+        if (nfp >= 0 && hier[nfp * 4 + 2] == -1) hier[nfp * 4 + 2] = ni;
+    }
+    /* write contours guest vector<vector<Point>> */
+    uint64_t vec_obj = unwrap(c->x[1], "findContours contours");
+    uint64_t arr = kept ? cs_guest_alloc((uint64_t)kept * 24, 16) : 0;
+    int out_i = 0;
+    for (int i = 0; i < ncont; i++) {
+        if (!keep[i]) continue;
+        uint64_t inner = cs_guest_alloc((uint64_t)(conts[i].n > 0 ? conts[i].n : 1) * 8, 16);
+        for (int k = 0; k < conts[i].n; k++) {
+            *(int32_t *)(cs_mem + inner + (uint64_t)k * 8) = conts[i].pts[k].x + offx;
+            *(int32_t *)(cs_mem + inner + (uint64_t)k * 8 + 4) = conts[i].pts[k].y + offy;
+        }
+        uint64_t slot = arr + (uint64_t)out_i * 24;
+        *(uint64_t *)(cs_mem + slot) = inner;
+        *(uint64_t *)(cs_mem + slot + 8) = inner + (uint64_t)conts[i].n * 8;
+        *(uint64_t *)(cs_mem + slot + 16) = inner + (uint64_t)conts[i].n * 8;
+        out_i++;
+    }
+    if (vec_obj) {
+        *(uint64_t *)(cs_mem + vec_obj) = arr;
+        *(uint64_t *)(cs_mem + vec_obj + 8) = arr + (uint64_t)kept * 24;
+        *(uint64_t *)(cs_mem + vec_obj + 16) = arr + (uint64_t)kept * 24;
+    }
+    /* hierarchy output */
+    if (c->x[2] && c->x[2] < guest_mem_size) {
+        uint64_t hm = unwrap(c->x[2], "findContours hierarchy");
+        if (hm) {
+            mat_create(hm, kept, 4, 4); /* CV_32SC1 */
+            GMat *h = gm(hm);
+            if (kept) {
+                for (int i = 0; i < kept; i++)
+                    for (int k = 0; k < 4; k++) set_elem(h, i, k, 0, hier[i * 4 + k]);
+            }
+        }
+    }
+    for (int i = 0; i < ncont; i++) free(conts[i].pts);
+    free(conts); free(tree_parent); free(final_parent); free(keep); free(remap_idx); free(hier);
+    free(fg); free(bg); free(queue); free(node_parent); free(node_depth); free(node_seen);
+    free(stack); free(edges);
+    (void)root_node;
+    return 1;
+}
+
+static int do_flood_fill(Cpu *c, int with_mask) {
+    uint64_t img_wrap = c->x[0];
+    uint64_t mask_a = 0, reg_seed, reg_newval, reg_rect = 0, reg_lo, reg_up;
+    int flags;
+    if (with_mask) {
+        mask_a = unwrap(c->x[1], "floodFill mask");
+        reg_seed = c->x[2]; reg_newval = c->x[3]; reg_rect = c->x[4];
+        reg_lo = c->x[5]; reg_up = c->x[6]; flags = (int32_t)(uint32_t)c->x[7];
+    } else {
+        reg_seed = c->x[1]; reg_newval = c->x[2]; reg_rect = c->x[3];
+        reg_lo = c->x[4]; reg_up = c->x[5]; flags = (int32_t)(uint32_t)c->x[6];
+    }
+    GMat *img = gm(unwrap(img_wrap, "floodFill image"));
+    int sx = (int32_t)(uint32_t)reg_seed, sy = (int32_t)(uint32_t)(reg_seed >> 32);
+    double newval[4] = {0,0,0,0}, lo[4] = {0,0,0,0}, up[4] = {0,0,0,0};
+    if (reg_newval) read_scalar(reg_newval, newval);
+    if (reg_lo) read_scalar(reg_lo, lo);
+    if (reg_up) read_scalar(reg_up, up);
+    int fixed = (flags & (1 << 16)) != 0;
+    int mask_only = (flags & (1 << 17)) != 0;
+    int conn8 = (flags & 255) == 8;
+    int mask_value = (flags >> 8) & 255;
+    if (!mask_value) mask_value = 255;
+    int rows = img->rows, cols = img->cols, cn = gcn(img);
+    if (sx < 0 || sy < 0 || sx >= cols || sy >= rows) { c->x[0] = 0; return 1; }
+    double *orig = snapshot(img);
+    double seedv[4] = {0,0,0,0};
+    for (int ch = 0; ch < cn; ch++) seedv[ch] = snap_at(orig, cols, cn, sy, sx, ch);
+    char *vis = calloc((size_t)rows * cols, 1);
+    int *queue = malloc(sizeof(int) * (size_t)(rows * cols > 0 ? rows * cols : 1));
+    int qh = 0, qt = 0, count = 0;
+    int mnx = sx, mxx = sx, mny = sy, mxy = sy;
+    queue[qt++] = sy * cols + sx;
+    vis[(size_t)sy * cols + sx] = 1;
+    const int dx8[8] = {1,-1,0,0,1,1,-1,-1}, dy8[8] = {0,0,1,-1,1,-1,1,-1};
+    while (qh < qt) {
+        int cur = queue[qh++];
+        int cx = cur % cols, cy = cur / cols;
+        count++;
+        if (cx < mnx) mnx = cx;
+        if (cx > mxx) mxx = cx;
+        if (cy < mny) mny = cy;
+        if (cy > mxy) mxy = cy;
+        if (!mask_only)
+            for (int ch = 0; ch < cn; ch++) set_elem(img, cy, cx, ch, newval[ch]);
+        if (mask_a) set_elem(gm(mask_a), cy + 1, cx + 1, 0, mask_value);
+        int lim = conn8 ? 8 : 4;
+        for (int k = 0; k < lim; k++) {
+            int nx = cx + dx8[k], ny = cy + dy8[k];
+            if (nx < 0 || ny < 0 || nx >= cols || ny >= rows) continue;
+            size_t ni = (size_t)ny * cols + nx;
+            if (vis[ni]) continue;
+            int ok = 1;
+            for (int ch = 0; ch < cn; ch++) {
+                double ref = fixed ? seedv[ch] : snap_at(orig, cols, cn, cy, cx, ch);
+                double diff = snap_at(orig, cols, cn, ny, nx, ch) - ref;
+                if (diff < -lo[ch] || diff > up[ch]) { ok = 0; break; }
+            }
+            if (!ok) continue;
+            vis[ni] = 1;
+            queue[qt++] = (int)ni;
+        }
+    }
+    if (reg_rect) {
+        *(int32_t *)(cs_mem + reg_rect) = mnx;
+        *(int32_t *)(cs_mem + reg_rect + 4) = mny;
+        *(int32_t *)(cs_mem + reg_rect + 8) = (count ? mxx - mnx + 1 : 0);
+        *(int32_t *)(cs_mem + reg_rect + 12) = (count ? mxy - mny + 1 : 0);
+    }
+    free(orig); free(vis); free(queue);
+    c->x[0] = (uint64_t)count;
+    return 1;
+}
+
+static int do_inpaint(Cpu *c) {
+    GMat *s = gm(unwrap(c->x[0], "inpaint src"));
+    GMat *mask = gm(unwrap(c->x[1], "inpaint mask"));
+    int rows = s->rows, cols = s->cols, cn = gcn(s);
+    double *buf = snapshot(s);
+    char *known = malloc((size_t)rows * cols);
+    int *queue = malloc(sizeof(int) * (size_t)(rows * cols > 0 ? rows * cols : 1));
+    int qh = 0, qt = 0;
+    for (int y = 0; y < rows; y++)
+        for (int x = 0; x < cols; x++) {
+            size_t i = (size_t)y * cols + x;
+            known[i] = get_elem(mask, y, x, 0) == 0;
+            if (known[i]) queue[qt++] = (int)i;
+        }
+    const int dx4[4] = {1,-1,0,0}, dy4[4] = {0,0,1,-1};
+    /* BFS layers inward: each unknown filled by mean of known 4-neighbors when first reached */
+    int *layer = queue, lh = 0, lt = qt;
+    (void)qh; (void)qt;
+    size_t total_unknown = 0;
+    for (size_t i = 0; i < (size_t)rows * cols; i++) if (!known[i]) total_unknown++;
+    size_t filled = 0;
+    while (filled < total_unknown) {
+        int progress = lt - lh;
+        if (progress <= 0) break; /* mask covers everything reachable */
+        int cur = layer[lh++];
+        int cx = cur % cols, cy = cur / cols;
+        for (int k = 0; k < 4; k++) {
+            int nx = cx + dx4[k], ny = cy + dy4[k];
+            if (nx < 0 || ny < 0 || nx >= cols || ny >= rows) continue;
+            size_t ni = (size_t)ny * cols + nx;
+            if (known[ni]) continue;
+            double acc[4] = {0,0,0,0};
+            int cnt = 0;
+            for (int kk = 0; kk < 4; kk++) {
+                int ax2 = nx + dx4[kk], ay2 = ny + dy4[kk];
+                if (ax2 < 0 || ay2 < 0 || ax2 >= cols || ay2 >= rows) continue;
+                if (!known[(size_t)ay2 * cols + ax2]) continue;
+                cnt++;
+                for (int ch = 0; ch < cn; ch++) acc[ch] += snap_at(buf, cols, cn, ay2, ax2, ch);
+            }
+            if (cnt) {
+                known[ni] = 1;
+                filled++;
+                for (int ch = 0; ch < cn; ch++)
+                    buf[ni * cn + ch] = acc[ch] / cnt;
+                layer[lt++] = (int)ni;
+            }
+        }
+    }
+    uint64_t da = out_mat(c->x[2], rows, cols, gtype(s));
+    GMat *d = gm(da);
+    for (int y = 0; y < rows; y++)
+        for (int x = 0; x < cols; x++)
+            for (int ch = 0; ch < cn; ch++)
+                set_elem(d, y, x, ch, snap_at(buf, cols, cn, y, x, ch));
+    free(buf); free(known); free(queue);
+    return 1;
+}
+
+static int do_svd_compute(Cpu *c) {
+    GMat *a = gm(unwrap(c->x[0], "SVD A"));
+    int m = a->rows, n = a->cols;
+    int flags = (int32_t)(uint32_t)c->x[4];
+    int no_uv = (flags & 1) != 0, full_uv = (flags & 2) != 0;
+    double *A = snapshot(a); /* row-major m x n, cn must be 1 */
+    if (gcn(a) != 1) { fprintf(stderr, "[cv] SVD expects single-channel\n"); abort(); }
+    int transposed = 0;
+    double *W = A;
+    int M = m, N = n;
+    if (m < n) { /* work on transpose: At = Ut S Vt', A = V S Ut' */
+        double *T = malloc(sizeof(double) * (size_t)m * n);
+        for (int i = 0; i < m; i++)
+            for (int j = 0; j < n; j++) T[(size_t)j * m + i] = A[(size_t)i * n + j];
+        free(W); W = T; M = n; N = m; transposed = 1;
+    }
+    /* one-sided Jacobi on columns of W (M x N, M>=N) */
+    double *V = calloc((size_t)N * N, sizeof(double));
+    for (int i = 0; i < N; i++) V[(size_t)i * N + i] = 1;
+    for (int sweep = 0; sweep < 60; sweep++) {
+        int off = 0;
+        for (int p = 0; p < N; p++)
+            for (int q = p + 1; q < N; q++) {
+                double alpha = 0, beta = 0, gamma = 0;
+                for (int i = 0; i < M; i++) {
+                    double wp = W[(size_t)i * N + p], wq = W[(size_t)i * N + q];
+                    alpha += wp * wp; beta += wq * wq; gamma += wp * wq;
+                }
+                if (fabs(gamma) <= 1e-15 * sqrt(alpha * beta) || alpha == 0 || beta == 0) continue;
+                off = 1;
+                double tau = (beta - alpha) / (2 * gamma);
+                double t = (tau >= 0 ? 1.0 : -1.0) / (fabs(tau) + sqrt(1 + tau * tau));
+                double cs = 1 / sqrt(1 + t * t), sn = cs * t;
+                for (int i = 0; i < M; i++) {
+                    double wp = W[(size_t)i * N + p], wq = W[(size_t)i * N + q];
+                    W[(size_t)i * N + p] = cs * wp - sn * wq;
+                    W[(size_t)i * N + q] = sn * wp + cs * wq;
+                }
+                for (int i = 0; i < N; i++) {
+                    double vp = V[(size_t)i * N + p], vq = V[(size_t)i * N + q];
+                    V[(size_t)i * N + p] = cs * vp - sn * vq;
+                    V[(size_t)i * N + q] = sn * vp + cs * vq;
+                }
+            }
+        if (!off) break;
+    }
+    double *sigma = malloc(sizeof(double) * N);
+    for (int j = 0; j < N; j++) {
+        double s2 = 0;
+        for (int i = 0; i < M; i++) { double v = W[(size_t)i * N + j]; s2 += v * v; }
+        sigma[j] = sqrt(s2);
+    }
+    /* sort descending */
+    for (int i = 0; i < N; i++)
+        for (int j = i + 1; j < N; j++)
+            if (sigma[j] > sigma[i]) {
+                double ts = sigma[i]; sigma[i] = sigma[j]; sigma[j] = ts;
+                for (int r = 0; r < M; r++) { double t = W[(size_t)r * N + i]; W[(size_t)r * N + i] = W[(size_t)r * N + j]; W[(size_t)r * N + j] = t; }
+                for (int r = 0; r < N; r++) { double t = V[(size_t)r * N + i]; V[(size_t)r * N + i] = V[(size_t)r * N + j]; V[(size_t)r * N + j] = t; }
+            }
+    int K = N; /* min(m,n) */
+    /* thin U (M x K): W columns normalized */
+    double *U = calloc((size_t)M * K, sizeof(double));
+    for (int j = 0; j < K; j++) {
+        if (sigma[j] > 1e-14) {
+            for (int i = 0; i < M; i++) U[(size_t)i * K + j] = W[(size_t)i * N + j] / sigma[j];
+        } else {
+            /* orthonormal completion against previous columns */
+            for (int trial = 0; trial < M && sigma[j] <= 1e-14; trial++) {
+                double *col = calloc(M, sizeof(double));
+                col[trial] = 1;
+                for (int prev = 0; prev <= j; prev++) {
+                    double dot = 0;
+                    for (int i = 0; i < M; i++) dot += col[i] * U[(size_t)i * K + prev];
+                    for (int i = 0; i < M; i++) col[i] -= dot * U[(size_t)i * K + prev];
+                }
+                double norm = 0;
+                for (int i = 0; i < M; i++) norm += col[i] * col[i];
+                norm = sqrt(norm);
+                if (norm > 1e-10) {
+                    for (int i = 0; i < M; i++) U[(size_t)i * K + j] = col[i] / norm;
+                    break;
+                }
+                free(col);
+            }
+        }
+    }
+    /* Outputs (depth = input depth) */
+    int odepth = gdepth(a);
+    int otype1 = odepth;
+    if (!no_uv) {
+        uint64_t wa = out_mat(c->x[1], K, 1, otype1);
+        GMat *wm = gm(wa);
+        for (int i = 0; i < K; i++) set_elem(wm, i, 0, 0, sigma[i]);
+    }
+    /* map (U,V) back through possible transpose */
+    double *Uout, *Vtout;
+    int Urows, Ucols, Vtrows, Vtcols;
+    if (!transposed) {
+        Uout = U; Urows = M; Ucols = full_uv ? M : K;
+        double *Vt = calloc((size_t)(full_uv ? N : K) * N, sizeof(double));
+        for (int i = 0; i < (full_uv ? N : K); i++)
+            for (int j = 0; j < N; j++) Vt[(size_t)i * N + j] = V[(size_t)j * N + i];
+        /* FULL_UV: V already N x N square orthonormal ✓; U needs completion to M cols handled below */
+        Vtout = Vt; Vtrows = full_uv ? N : K; Vtcols = N;
+    } else {
+        /* A = V * S * U^T : Uout = V (N x K -> m x K), Vt = U^T (K x M -> K x n) */
+        Uout = V; Urows = N; Ucols = full_uv ? N : K;
+        double *Vt = calloc((size_t)(full_uv ? M : K) * M, sizeof(double));
+        for (int i = 0; i < (full_uv ? M : K); i++)
+            for (int j = 0; j < M; j++) {
+                if (i < K) Vt[(size_t)i * M + j] = U[(size_t)j * K + i];
+                else Vt[(size_t)i * M + j] = (i == j) ? 1 : 0; /* crude completion for FULL (rare) */
+            }
+        Vtout = Vt; Vtrows = full_uv ? M : K; Vtcols = M;
+    }
+    if (!no_uv) {
+        uint64_t ua = out_mat(c->x[2], Urows, Ucols, otype1);
+        GMat *um = gm(ua);
+        for (int i = 0; i < Urows; i++)
+            for (int j = 0; j < Ucols; j++) {
+                double v = 0;
+                if (j < K && Urows == M && !transposed) v = U[(size_t)i * K + j];
+                else if (j < K && transposed) v = V[(size_t)i * N + j];
+                else if (i == j) v = 1; /* FULL completion fallback (diagonal) */
+                set_elem(um, i, j, 0, v);
+            }
+        uint64_t va = out_mat(c->x[3], Vtrows, Vtcols, otype1);
+        GMat *vm = gm(va);
+        for (int i = 0; i < Vtrows; i++)
+            for (int j = 0; j < Vtcols; j++)
+                set_elem(vm, i, j, 0, Vtout[(size_t)i * Vtcols + j]);
+        free(Vtout);
+    }
+    free(W); free(V); free(sigma); free(U);
+    return 1;
+}
+
+static int do_imread(Cpu *c) {
+    char path[1024];
+    read_cvstring(c->x[0], path, sizeof path);
+    int flags = (int32_t)(uint32_t)c->x[1];
+    uint64_t dst = c->x[8];
+    int req = 0; /* unchanged */
+    if (flags == 0) req = 1;
+    else if (flags == 1) req = 3;
+    int w = 0, h = 0, comp = 0;
+    unsigned char *data = stbi_load(path, &w, &h, &comp, req);
+    if (!data) { /* empty Mat */
+        mat_create(dst, 0, 0, 0);
+        gm(dst)->flags = (int32_t)MAGIC_VAL;
+        return 1;
+    }
+    int nch = req ? req : comp;
+    int type = (nch == 1 ? 0 : nch == 3 ? 16 : 24);
+    mat_create(dst, h, w, type);
+    GMat *d = gm(dst);
+    memcpy(cs_mem + d->data, data, (size_t)w * h * nch);
+    stbi_image_free(data);
+    return 1;
+}
+
+static int do_imwrite(Cpu *c) {
+    char path[1024];
+    read_cvstring(c->x[0], path, sizeof path);
+    GMat *s = gm(unwrap(c->x[1], "imwrite img"));
+    int cn = gcn(s);
+    if (gdepth(s) != 0) { fprintf(stderr, "[cv] imwrite non-8U unsupported (Phase 4b)\n"); abort(); }
+    unsigned char *buf = malloc((size_t)s->rows * s->cols * cn);
+    for (int y = 0; y < s->rows; y++)
+        for (int x = 0; x < s->cols; x++)
+            for (int ch = 0; ch < cn; ch++)
+                buf[((size_t)y * s->cols + x) * cn + ch] = (unsigned char)llround(get_elem(s, y, x, ch));
+    int ok;
+    const char *dot = strrchr(path, '.');
+    if (dot && (!strcmp(dot, ".png") || !strcmp(dot, ".PNG")))
+        ok = stbi_write_png(path, s->cols, s->rows, cn, buf, s->cols * cn);
+    else if (dot && (!strcmp(dot, ".jpg") || !strcmp(dot, ".jpeg") || !strcmp(dot, ".JPG")))
+        ok = stbi_write_jpg(path, s->cols, s->rows, cn, buf, 92);
+    else if (dot && (!strcmp(dot, ".bmp") || !strcmp(dot, ".BMP")))
+        ok = stbi_write_bmp(path, s->cols, s->rows, cn, buf);
+    else
+        ok = stbi_write_png(path, s->cols, s->rows, cn, buf, s->cols * cn);
+    free(buf);
+    c->x[0] = ok ? 1 : 0;
+    return 1;
 }
 
