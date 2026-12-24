@@ -630,6 +630,11 @@ static inline uint32_t flt32(uint32_t a, uint32_t b) { return as_f32(a) < as_f32
 static inline uint32_t fle32(uint32_t a, uint32_t b) { return as_f32(a) <= as_f32(b); }
 static inline uint32_t feq32(uint32_t a, uint32_t b) { return as_f32(a) == as_f32(b); }
 static inline uint32_t fnan32(uint32_t a) { return isnan(as_f32(a)); }
+static inline float as_f16h(uint16_t h) { uint32_t s=(h>>15)&1, e=(h>>10)&31, f=h&1023; float v; if(e==0) v=ldexpf((float)f,-24); else if(e==31) v=f?NAN:INFINITY; else v=ldexpf(1024.0f+(float)f,(int)e-25); return s?-v:v; }
+static inline uint32_t fnan16(uint32_t a) { uint16_t h=(uint16_t)a; return ((h>>10)&31)==31 && (h&1023)!=0; }
+static inline uint32_t flt16(uint32_t a, uint32_t b) { return as_f16h((uint16_t)a) < as_f16h((uint16_t)b); }
+static inline uint32_t fle16(uint32_t a, uint32_t b) { return as_f16h((uint16_t)a) <= as_f16h((uint16_t)b); }
+static inline uint32_t feq16(uint32_t a, uint32_t b) { return as_f16h((uint16_t)a) == as_f16h((uint16_t)b); }
 static inline uint32_t truncf32(uint32_t a) { return (uint32_t)(int32_t)as_f32(a); }
 static inline uint32_t floorf32(uint32_t a) { return (uint32_t)(int32_t)floorf(as_f32(a)); }
 static inline uint32_t ceilf32(uint32_t a) { return (uint32_t)(int32_t)ceilf(as_f32(a)); }

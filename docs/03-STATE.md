@@ -63,9 +63,27 @@ libmagicenhancer 935 funcs / 240k ops; libpagescanner 5,668 funcs / 2.1M ops.
   Verified: cross-lib CVNN::Tensor::create/shape/setTensorSupportPack through magic PLT.
   Note CVNN::Tensor::shape() returns a {size_t n; int* data} ref object in this build.
 
-## Phase 4c (next)
-- libMNN.so emit-all as third image (magic imports MNN::Interpreter/Tensor + ccinn from
-  liboctopus_classifier — check which lib provides ccinn::Net/Extractor exports).
-- Execute a full JNI root (deshadowImagePtrNew) end-to-end in the harness:
-  initDeshadowModelNew(env,this,sessionId) -> scanet::init_model; then deshadow on a
-  guest cv::Mat; wire result into CamScannerPC GUI (../CamScannerPC) via a small C API.
+## Phase 4c (done except deshadow E2E)
+- libMNN.so (2,484 funcs) + libncnn.so/ccinn (2,036 funcs) whole-lib emit-all as 3rd/4th
+  guest images (registry dispatch, bases cvnn@0x800000 mnn@0x1000000 ncnn@0x1800000).
+  ccinn::Net lives in libncnn.so (found by scanning all 69 APK libs).
+- Ghidra recovery: AddAndDumpFunctions recovered functions Ghidra missed (MNN +1,930,
+  CVNN +1,767, magic +202, ncnn +235) from vtable/branch targets; emit_all merges dumps
+  and tail-splits embedded entries reached by CALL/veneer branches.
+- std_shim += POSIX fd I/O, stdio (fopen/fread/fprintf/sprintf...), opendir/readdir,
+  stat/access/mkdir, real pthread mutex/condvar registries, guest threads.
+- Verified: 4-image cross-lib Tensor create/shape/setPack; dispatch/CV/AES regressions.
+
+## Known blocker: deshadow E2E (runtime/test_desadow.c)
+initDeshadowModelNew -> scanet::init_model -> MNN InferNet initilize -> MNN singleton
+init (mnn_fn_08cfe4) -> vector<shared_ptr> reserve (mnn_fn_08d1f0) leaves the vector
+corrupt (begin/cap set, end=0, end value written at +8) and the shrink loop reads
+*(end-8). Suspected single-function miscompilation in the reserve emitted code;
+everything before it (in-lib AES model decrypt, MNN interpreter/session creation
+entry, thread pool with condvars) executes correctly.
+Next: diff fn_08d1f0 generated C against REA pseudocode store-by-store.
+
+## Phase 5 (next)
+- Fix the reserve miscompilation -> deshadowImagePtrNew runs E2E in the harness.
+- cs_api.dll (cs_init/cs_deshadow) + CamScannerPC GUI "1:1 native" button via ctypes.
+- pagescanner emit-all as 5th image for ScanImgPNew (DetectBorder/Dewarp roots).

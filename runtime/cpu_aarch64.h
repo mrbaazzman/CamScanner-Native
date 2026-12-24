@@ -26,7 +26,7 @@ typedef struct Cpu {
     uint64_t tmpCY, tmpOV, tmpNG, tmpZR;
 
     /* SLEIGH scratch regs observed in dumps: TMPD/TMPS/TMPQ, tmp_ldXn (atomics). */
-    uint64_t TMPD1, TMPD2, TMPD3, TMPD4, TMPS1, TMPS2, TMPS3, TMPS4, TMPS5, TMPS6, tmp_ldXn;
+    uint64_t TMPD1, TMPD2, TMPD3, TMPD4, TMPS1, TMPS2, TMPS3, TMPS4, TMPS5, TMPS6, tmp_ldXn, tmp_stXn;
     unsigned __int128 TMPQ1, TMPQ2, TMPQ3, TMPQ4;
     uint32_t exc; /* exclusive monitor state (ExclusiveMonitorPass/Status) */
 
