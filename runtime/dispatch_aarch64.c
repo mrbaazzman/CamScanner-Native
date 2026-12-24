@@ -29,14 +29,68 @@
 #ifdef CS_MULTI_LIB
 #include "plt_map_cvnn.h"
 #include "exports_cvnn.h"
-#define CVNN_GUEST_BASE 0x4000000ull
+#include "plt_map_mnn.h"
+#include "exports_mnn.h"
+#include "plt_map_ncnn.h"
+#include "exports_ncnn.h"
+#include "exports_magic.h"
+#define CVNN_GUEST_BASE 0x800000ull
+#define MNN_GUEST_BASE 0x1000000ull
+#define NCNN_GUEST_BASE 0x1800000ull
 extern void magic_call_target(Cpu *c, uint8_t *mem, uint64_t target);
 extern void cvnn_call_target(Cpu *c, uint8_t *mem, uint64_t target);
+extern void mnn_call_target(Cpu *c, uint8_t *mem, uint64_t target);
+extern void ncnn_call_target(Cpu *c, uint8_t *mem, uint64_t target);
+
+typedef struct { uint64_t plt; const char *sym; uint64_t defval; } CsPltEntry;
+typedef struct { const char *sym; uint64_t defval; } CsExportEntry;
+typedef struct {
+    uint64_t base, plt_lo, plt_hi;
+    const CsPltEntry *plt_map; unsigned plt_count;
+    const CsExportEntry *exports; unsigned exports_count;
+    void (*call_target_fn)(Cpu *, uint8_t *, uint64_t);
+} CsLib;
+
+static const CsLib cs_libs[] = {
+    {0x0ull, PLT_RANGE_START, PLT_RANGE_END,
+     (const CsPltEntry *)plt_map, plt_map_count,
+     (const CsExportEntry *)magic_exports, magic_exports_count, magic_call_target},
+    {CVNN_GUEST_BASE, cvnn_PLT_RANGE_START, cvnn_PLT_RANGE_END,
+     (const CsPltEntry *)cvnn_plt_map, cvnn_plt_map_count,
+     (const CsExportEntry *)cvnn_exports, cvnn_exports_count, cvnn_call_target},
+    {MNN_GUEST_BASE, mnn_PLT_RANGE_START, mnn_PLT_RANGE_END,
+     (const CsPltEntry *)mnn_plt_map, mnn_plt_map_count,
+     (const CsExportEntry *)mnn_exports, mnn_exports_count, mnn_call_target},
+    {NCNN_GUEST_BASE, ncnn_PLT_RANGE_START, ncnn_PLT_RANGE_END,
+     (const CsPltEntry *)ncnn_plt_map, ncnn_plt_map_count,
+     (const CsExportEntry *)ncnn_exports, ncnn_exports_count, ncnn_call_target},
+};
+#define CS_NLIBS (sizeof(cs_libs) / sizeof(cs_libs[0]))
+
+static const CsLib *cs_lib_for_plt(uint64_t plt) {
+    for (unsigned i = 0; i < CS_NLIBS; i++)
+        if (plt >= cs_libs[i].base + cs_libs[i].plt_lo && plt < cs_libs[i].base + cs_libs[i].plt_hi)
+            return &cs_libs[i];
+    return NULL;
+}
+static const CsLib *cs_lib_for_addr(uint64_t a) {
+    const CsLib *best = &cs_libs[0];
+    for (unsigned i = 1; i < CS_NLIBS; i++)
+        if (a >= cs_libs[i].base) best = &cs_libs[i];
+    return best;
+}
+static const CsPltEntry *cs_find_plt(const CsLib *lib, uint64_t key) {
+    unsigned lo = 0, hi = lib->plt_count;
+    while (lo < hi) {
+        unsigned mid = (lo + hi) / 2;
+        if (lib->plt_map[mid].plt < key) lo = mid + 1; else hi = mid;
+    }
+    return (lo < lib->plt_count && lib->plt_map[lo].plt == key) ? &lib->plt_map[lo] : NULL;
+}
 
 /* Unprefixed router used by pthread_once / guest thread entry (std_shim). */
 void call_target(Cpu *c, uint8_t *mem, uint64_t target) {
-    if (target >= CVNN_GUEST_BASE) cvnn_call_target(c, mem, target);
-    else magic_call_target(c, mem, target);
+    cs_lib_for_addr(target)->call_target_fn(c, mem, target);
 }
 #endif
 
@@ -285,13 +339,11 @@ int cs_unresolved_call(Cpu *c, uint8_t *mem, uint64_t target) {
     uint64_t dest = target + (uint64_t)((int64_t)imm * 4);
     if (dest == target || dest >= guest_mem_size) return 0;
 #ifdef CS_MULTI_LIB
-    if ((dest >= PLT_RANGE_START && dest < PLT_RANGE_END) ||
-        (dest >= CVNN_GUEST_BASE + cvnn_PLT_RANGE_START && dest < CVNN_GUEST_BASE + cvnn_PLT_RANGE_END)) {
+    if (cs_lib_for_plt(dest)) {
         call_import(c, mem, dest);
         return 1;
     }
-    if (dest >= CVNN_GUEST_BASE) cvnn_call_target(c, mem, dest);
-    else magic_call_target(c, mem, dest);
+    cs_lib_for_addr(dest)->call_target_fn(c, mem, dest);
     return 1;
 #else
     if (dest >= PLT_RANGE_START && dest < PLT_RANGE_END) call_import(c, mem, dest);
@@ -301,48 +353,25 @@ int cs_unresolved_call(Cpu *c, uint8_t *mem, uint64_t target) {
 }
 
 #ifdef CS_MULTI_LIB
-static const PltSym *find_in_map(const PltSym *map, unsigned count, uint64_t plt) {
-    unsigned lo = 0, hi = count;
-    while (lo < hi) {
-        unsigned mid = (lo + hi) / 2;
-        if (map[mid].plt < plt) lo = mid + 1; else hi = mid;
-    }
-    return (lo < count && map[lo].plt == plt) ? &map[lo] : NULL;
-}
-static const cvnn_PltSym *find_in_cvnn_map(uint64_t plt) {
-    unsigned lo = 0, hi = cvnn_plt_map_count;
-    while (lo < hi) {
-        unsigned mid = (lo + hi) / 2;
-        if (cvnn_plt_map[mid].plt < plt) lo = mid + 1; else hi = mid;
-    }
-    return (lo < cvnn_plt_map_count && cvnn_plt_map[lo].plt == plt) ? &cvnn_plt_map[lo] : NULL;
-}
-
 void call_import(Cpu *c, uint8_t *mem, uint64_t plt) {
     cs_cpu = c; cs_mem = mem;
-    const PltSym *e = NULL;
-    const cvnn_PltSym *ce = NULL;
-    int lib = -1;
-    if (plt >= PLT_RANGE_START && plt < PLT_RANGE_END) {
-        e = find_in_map(plt_map, plt_map_count, plt); lib = 0;
-    } else if (plt >= CVNN_GUEST_BASE + cvnn_PLT_RANGE_START && plt < CVNN_GUEST_BASE + cvnn_PLT_RANGE_END) {
-        ce = find_in_cvnn_map(plt - CVNN_GUEST_BASE); lib = 1;
+    const CsLib *lib = cs_lib_for_plt(plt);
+    const CsPltEntry *e = lib ? cs_find_plt(lib, plt - lib->base) : NULL;
+    if (lib && e && e->defval) {
+        lib->call_target_fn(c, mem, e->defval + lib->base);
+        return;
     }
-    if (lib == 0 && e && e->defval) { magic_call_target(c, mem, e->defval); return; }
-    if (lib == 1 && ce && ce->defval) { cvnn_call_target(c, mem, ce->defval + CVNN_GUEST_BASE); return; }
-    const char *sym = lib == 0 && e ? e->sym : lib == 1 && ce ? ce->sym : NULL;
+    const char *sym = e ? e->sym : NULL;
     if (sym && handle_import(c, sym)) return;
     if (sym) { /* cross-lib defined symbol: route by name via export tables */
-        for (unsigned i = 0; i < cvnn_exports_count; i++)
-            if (!strcmp(sym, cvnn_exports[i].sym)) {
-                cvnn_call_target(c, mem, cvnn_exports[i].defval + CVNN_GUEST_BASE);
-                return;
-            }
-        for (unsigned i = 0; i < plt_map_count; i++)
-            if (!strcmp(sym, plt_map[i].sym) && plt_map[i].defval) {
-                magic_call_target(c, mem, plt_map[i].defval);
-                return;
-            }
+        for (unsigned li = 0; li < CS_NLIBS; li++) {
+            const CsLib *L = &cs_libs[li];
+            for (unsigned i = 0; i < L->exports_count; i++)
+                if (!strcmp(sym, L->exports[i].sym)) {
+                    L->call_target_fn(c, mem, L->exports[i].defval + L->base);
+                    return;
+                }
+        }
         fprintf(stderr, "[dispatch] unimplemented import: %s (plt=0x%llx)\n", sym, (unsigned long long)plt);
         abort();
     }

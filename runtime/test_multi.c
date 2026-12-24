@@ -7,7 +7,8 @@
 #include "plt_map_cvnn.h"
 #include "exports_cvnn.h"
 
-#define CVNN_GB 0x4000000ull
+#define CVNN_GB 0x800000ull
+#define ARENA_START 0x2000000ull
 extern void magic_call_target(Cpu *c, uint8_t *mem, uint64_t target);
 extern void cvnn_call_target(Cpu *c, uint8_t *mem, uint64_t target);
 
@@ -42,9 +43,9 @@ int main(int argc, char **argv) {
     mem = calloc(1, sz);
     if (fread(mem, 1, sz, f) != (size_t)sz) return 2;
     fclose(f);
-    cs_dispatch_init(mem, (uint64_t)sz, 0x800000ull);
+    cs_dispatch_init(mem, (uint64_t)sz, ARENA_START);
     memset(&cpu, 0, sizeof cpu);
-    cpu.sp = 0x800000ull + 0x100000; /* arena stack area (harness only) */
+    cpu.sp = ARENA_START + 0x100000; /* arena stack area (harness only) */
     cpu.tpidr_el0 = cs_guest_alloc(64, 16);
 
     /* A: cross-lib CVNN::Tensor::create via magic PLT slot */
@@ -61,7 +62,7 @@ int main(int argc, char **argv) {
             *(uint64_t *)(mem + vec + 8) = dims_data + 8;
             *(uint64_t *)(mem + vec + 16) = dims_data + 8;
             memset(&cpu, 0, sizeof cpu);
-            cpu.sp = 0x800000ull + 0x100000;
+            cpu.sp = ARENA_START + 0x100000;
             cpu.tpidr_el0 = cs_guest_alloc(64, 16);
             cpu.x[0] = vec;
             cpu.x[1] = 0x220ull | (1ull << 16); /* halide float32: type_code=(2<<8)|32, lanes=1 */
@@ -80,7 +81,7 @@ int main(int argc, char **argv) {
         uint64_t def = cvnn_def("_ZN4CVNN11TensorUtils20setTensorSupportPackEPKNS_6TensorEb");
         /* snapshot the internal object pointed to by tensor+0x40 writably: just check no crash + ret */
         memset(&cpu, 0, sizeof cpu);
-        cpu.sp = 0x800000ull + 0x100000;
+        cpu.sp = ARENA_START + 0x100000;
         cpu.tpidr_el0 = cs_guest_alloc(64, 16);
         cpu.x[0] = tensor; cpu.x[1] = 1;
         cvnn_call_target(&cpu, mem, def + CVNN_GB);
@@ -93,7 +94,7 @@ int main(int argc, char **argv) {
         CHECK(plt != 0, "Tensor::shape in magic PLT map");
         if (plt) {
             memset(&cpu, 0, sizeof cpu);
-            cpu.sp = 0x800000ull + 0x100000;
+            cpu.sp = ARENA_START + 0x100000;
             cpu.tpidr_el0 = cs_guest_alloc(64, 16);
             cpu.x[0] = tensor;
             call_import(&cpu, mem, plt);
@@ -101,7 +102,7 @@ int main(int argc, char **argv) {
             int okd = 0;
             uint64_t b = 0, e = 0;
             int d0 = -1, d1 = -1;
-            if (vecref && vecref + 24 <= 0x4318b30ull) {
+            if (vecref && vecref + 24 <= (uint64_t)sz) {
                 /* shape() ref points to {size_t n; int* data; ...} in this CVNN build */
                 uint64_t n = *(uint64_t *)(mem + vecref);
                 uint64_t p = *(uint64_t *)(mem + vecref + 8);
