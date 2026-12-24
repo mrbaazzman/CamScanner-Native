@@ -78,8 +78,6 @@ class Image:
         count = None
         gnu_hash = self.dyn.get(DT_GNU_HASH)
         if gnu_hash:  # count via last chain entry in .gnu.hash
-            nbuckets, _symoffset, bloom_size = struct.unpack_from("<III", self.mem, gnu_hash + 4)[:3] \
-                if False else struct.unpack_from("<IIII", self.mem, gnu_hash)[:3] + (0,)
             nbuckets, symoffset, bloom_size = struct.unpack_from("<III", self.mem, gnu_hash)
             buckets_off = gnu_hash + 16 + bloom_size * 8
             chain_off = buckets_off + nbuckets * 4

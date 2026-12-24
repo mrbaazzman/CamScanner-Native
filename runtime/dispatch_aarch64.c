@@ -26,6 +26,20 @@
 #endif
 #include CS_PLT_MAP
 
+#ifdef CS_MULTI_LIB
+#include "plt_map_cvnn.h"
+#include "exports_cvnn.h"
+#define CVNN_GUEST_BASE 0x4000000ull
+extern void magic_call_target(Cpu *c, uint8_t *mem, uint64_t target);
+extern void cvnn_call_target(Cpu *c, uint8_t *mem, uint64_t target);
+
+/* Unprefixed router used by pthread_once / guest thread entry (std_shim). */
+void call_target(Cpu *c, uint8_t *mem, uint64_t target) {
+    if (target >= CVNN_GUEST_BASE) cvnn_call_target(c, mem, target);
+    else magic_call_target(c, mem, target);
+}
+#endif
+
 uint64_t guest_mem_size;
 Cpu *cs_cpu;
 uint8_t *cs_mem;
@@ -259,6 +273,83 @@ static int handle_import(Cpu *c, const char *sym) {
     return 0; /* unhandled: caller reports */
 }
 
+/* Linker veneers: a 4-byte `b <target>` between functions, referenced by
+ * vtables but owned by no Ghidra function. Decode and route to the target
+ * (PLT stub or direct function). Returns 1 if handled. */
+int cs_unresolved_call(Cpu *c, uint8_t *mem, uint64_t target) {
+    if (target + 4 > guest_mem_size) return 0;
+    uint32_t w;
+    memcpy(&w, mem + target, 4);
+    if ((w & 0xFC000000u) != 0x14000000u) return 0; /* not unconditional B */
+    int32_t imm = (int32_t)(w << 6) >> 6;
+    uint64_t dest = target + (uint64_t)((int64_t)imm * 4);
+    if (dest == target || dest >= guest_mem_size) return 0;
+#ifdef CS_MULTI_LIB
+    if ((dest >= PLT_RANGE_START && dest < PLT_RANGE_END) ||
+        (dest >= CVNN_GUEST_BASE + cvnn_PLT_RANGE_START && dest < CVNN_GUEST_BASE + cvnn_PLT_RANGE_END)) {
+        call_import(c, mem, dest);
+        return 1;
+    }
+    if (dest >= CVNN_GUEST_BASE) cvnn_call_target(c, mem, dest);
+    else magic_call_target(c, mem, dest);
+    return 1;
+#else
+    if (dest >= PLT_RANGE_START && dest < PLT_RANGE_END) call_import(c, mem, dest);
+    else call_target(c, mem, dest);
+    return 1;
+#endif
+}
+
+#ifdef CS_MULTI_LIB
+static const PltSym *find_in_map(const PltSym *map, unsigned count, uint64_t plt) {
+    unsigned lo = 0, hi = count;
+    while (lo < hi) {
+        unsigned mid = (lo + hi) / 2;
+        if (map[mid].plt < plt) lo = mid + 1; else hi = mid;
+    }
+    return (lo < count && map[lo].plt == plt) ? &map[lo] : NULL;
+}
+static const cvnn_PltSym *find_in_cvnn_map(uint64_t plt) {
+    unsigned lo = 0, hi = cvnn_plt_map_count;
+    while (lo < hi) {
+        unsigned mid = (lo + hi) / 2;
+        if (cvnn_plt_map[mid].plt < plt) lo = mid + 1; else hi = mid;
+    }
+    return (lo < cvnn_plt_map_count && cvnn_plt_map[lo].plt == plt) ? &cvnn_plt_map[lo] : NULL;
+}
+
+void call_import(Cpu *c, uint8_t *mem, uint64_t plt) {
+    cs_cpu = c; cs_mem = mem;
+    const PltSym *e = NULL;
+    const cvnn_PltSym *ce = NULL;
+    int lib = -1;
+    if (plt >= PLT_RANGE_START && plt < PLT_RANGE_END) {
+        e = find_in_map(plt_map, plt_map_count, plt); lib = 0;
+    } else if (plt >= CVNN_GUEST_BASE + cvnn_PLT_RANGE_START && plt < CVNN_GUEST_BASE + cvnn_PLT_RANGE_END) {
+        ce = find_in_cvnn_map(plt - CVNN_GUEST_BASE); lib = 1;
+    }
+    if (lib == 0 && e && e->defval) { magic_call_target(c, mem, e->defval); return; }
+    if (lib == 1 && ce && ce->defval) { cvnn_call_target(c, mem, ce->defval + CVNN_GUEST_BASE); return; }
+    const char *sym = lib == 0 && e ? e->sym : lib == 1 && ce ? ce->sym : NULL;
+    if (sym && handle_import(c, sym)) return;
+    if (sym) { /* cross-lib defined symbol: route by name via export tables */
+        for (unsigned i = 0; i < cvnn_exports_count; i++)
+            if (!strcmp(sym, cvnn_exports[i].sym)) {
+                cvnn_call_target(c, mem, cvnn_exports[i].defval + CVNN_GUEST_BASE);
+                return;
+            }
+        for (unsigned i = 0; i < plt_map_count; i++)
+            if (!strcmp(sym, plt_map[i].sym) && plt_map[i].defval) {
+                magic_call_target(c, mem, plt_map[i].defval);
+                return;
+            }
+        fprintf(stderr, "[dispatch] unimplemented import: %s (plt=0x%llx)\n", sym, (unsigned long long)plt);
+        abort();
+    }
+    fprintf(stderr, "[dispatch] call_import unknown plt=0x%llx\n", (unsigned long long)plt);
+    abort();
+}
+#else
 void call_import(Cpu *c, uint8_t *mem, uint64_t plt) {
     (void)mem;
     cs_cpu = c; cs_mem = mem;
@@ -282,3 +373,4 @@ void call_import(Cpu *c, uint8_t *mem, uint64_t plt) {
         abort();
     }
 }
+#endif

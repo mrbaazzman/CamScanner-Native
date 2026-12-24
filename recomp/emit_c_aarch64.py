@@ -13,6 +13,17 @@ PLT_START = 0
 PLT_END = 0
 IMAGE_BASE = 0x100000  # Ghidra ELF load base recorded in dump header H line
 PLT_DEFS = {}  # plt guest addr -> defined guest addr (same-lib PLT calls), from --plt-defs
+PREFIX = ""        # symbol prefix for multi-lib linking (fn_/call_target/call_indirect)
+GUEST_BASE = 0     # guest load base for multi-image runtime (0 = legacy single-image)
+
+
+def _apply_prefix(text):
+    if not PREFIX:
+        return text
+    text = re.sub(r"\bfn_", PREFIX + "fn_", text)
+    text = re.sub(r"\bcall_target\b", PREFIX + "call_target", text)
+    text = re.sub(r"\bcall_indirect\b", PREFIX + "call_indirect", text)
+    return text
 
 
 def call_targets(func: Func):
@@ -67,6 +78,7 @@ def emit_closure(root: Func, by_entry: dict, image_base: int = 0x100000) -> str:
     lines.append("void call_target(Cpu *c, uint8_t *mem, uint64_t target);")
     lines.append("void call_indirect(Cpu *c, uint8_t *mem, uint64_t target);")
     lines.append("void call_import(Cpu *c, uint8_t *mem, uint64_t plt);")
+    lines.append("int cs_unresolved_call(Cpu *c, uint8_t *mem, uint64_t target);")
     lines.append("")
     for f in order:
         lines.append(f"void fn_{f.entry:06x}(Cpu *c, uint8_t *mem);")
@@ -77,15 +89,15 @@ def emit_closure(root: Func, by_entry: dict, image_base: int = 0x100000) -> str:
     lines.append("void call_target(Cpu *c, uint8_t *mem, uint64_t target) {")
     lines.append("    switch (target) {")
     for f in order:
-        lines.append(f"    case 0x{f.entry:06x}ull: fn_{f.entry:06x}(c, mem); return;")
-    lines.append("    default: guest_fault(target, 1); return;")
+        lines.append(f"    case 0x{f.entry + GUEST_BASE:06x}ull: fn_{f.entry:06x}(c, mem); return;")
+    lines.append("    default: if (!cs_unresolved_call(c, mem, target)) guest_fault(target, 1); return;")
     lines.append("    }")
     lines.append("}")
     lines.append("")
     lines.append("void call_indirect(Cpu *c, uint8_t *mem, uint64_t target) {")
     lines.append("    call_target(c, mem, target);")
     lines.append("}")
-    return "\n".join(lines) + "\n"
+    return _apply_prefix("\n".join(lines) + "\n")
 
 
 REGS = {
@@ -180,15 +192,15 @@ class Emitter:
         if v.is_unique:
             return self.u(v.value)
         if v.is_ram:
-            return f"ld{v.size}(mem, 0x{int(v.value, 10):x}u)"
+            return f"ld{v.size}(mem, 0x{int(v.value, 10) + GUEST_BASE:x}ull)"
         raise ValueError(f"unsupported read space {v.space}")
 
     def addr_expr(self, v: Varnode) -> str:
         if v.is_const:
-            value = (int(v.value, 10) - self.image_base) & 0xFFFFFFFFFFFFFFFF
+            value = (int(v.value, 10) - self.image_base + GUEST_BASE) & 0xFFFFFFFFFFFFFFFF
             return f"0x{value:x}ull"
         if v.is_ram:
-            return f"0x{int(v.value, 10):x}ull"
+            return f"0x{int(v.value, 10) + GUEST_BASE:x}ull"
         return self.rd(v)
 
     def code_const(self, v: Varnode) -> str:
@@ -198,7 +210,7 @@ class Emitter:
             if rel in self.f.addr_to_insn or (
                 self.cur_insn is not None and 0 <= rel - self.cur_insn.addr <= 12
             ):
-                return f"0x{rel:x}ull"
+                return f"0x{rel + GUEST_BASE:x}ull"
         return self.rd(v)
 
     def u(self, off: str) -> str:
@@ -237,7 +249,7 @@ class Emitter:
                         and self.cur_insn.mnemonic.startswith("bl"))
                 )
             ):
-                rel = (int(a[0].value, 10) - self.image_base) & 0xFFFFFFFFFFFFFFFF
+                rel = (int(a[0].value, 10) - self.image_base + GUEST_BASE) & 0xFFFFFFFFFFFFFFFF
                 self.line(self.wr(out, f"0x{rel:x}ull"))
             else:
                 self.line(self.wr(out, self.rd(a[0])))
@@ -321,7 +333,11 @@ class Emitter:
         elif o == "BRANCHIND":
             self.line(f"c->pc = ({self.rd(a[0])}); goto dispatch;")
         elif o == "CALL":
-            self.line(f"call_target(c, mem, 0x{self.target_addr(a[0]):x}ull);")
+            _t = self.target_addr(a[0])
+            if PLT_START <= _t < PLT_END:
+                self.line(f"call_import(c, mem, 0x{_t:06x}ull);")
+            else:
+                self.line(f"call_target(c, mem, 0x{_t:06x}ull);")
         elif o == "CALLIND":
             self.line(f"call_indirect(c, mem, {self.rd(a[0])});")
         elif o == "RETURN":
@@ -329,9 +345,11 @@ class Emitter:
         elif o == "CALLOTHER":
             name = op.userop or ""
             if name == "ExclusiveMonitorPass":
-                self.line("c->exc = 1;")
+                # SLEIGH semantics: return current monitor state, then clear it.
+                # (ldaxr sets it — see emit_body mnemonic hook below.)
                 if out is not None:
-                    self.line(self.wr(out, "1"))
+                    self.line(self.wr(out, "c->exc"))
+                self.line("c->exc = 0;")
             elif name == "ExclusiveMonitorsStatus":
                 if out is not None:
                     self.line(self.wr(out, "c->exc"))
@@ -438,7 +456,7 @@ class Emitter:
         elif name in ("sqxtn", "sqxtun", "uqxtn"):
             self.line(self.wr(op.out, f"neon_{name}128((unsigned __int128)({self.rd(a[2])}), {elem}u)"))
         elif name in ("sqxtn2", "sqxtun2", "uqxtn2"):
-            self.line(self.wr(op.out, f"neon_{name}128((unsigned __int128)({self.rd(a[1])}), (unsigned __int128)({self.rd(a[2])}), {elem}u)"))
+            self.line(self.wr(op.out, f"neon_{name}_128((unsigned __int128)({self.rd(a[1])}), (unsigned __int128)({self.rd(a[2])}), {elem}u)"))
         elif name in ("uaddlv", "saddlv", "smaxv", "sminv", "umaxv", "uminv"):
             self.line(self.wr(op.out, f"neon_{name}128((unsigned __int128)({self.rd(a[1])}), {elem}u)"))
         elif name == "tbl":
@@ -450,7 +468,7 @@ class Emitter:
 
     def target_addr(self, v: Varnode) -> int:
         value = int(v.value, 10)
-        return (value - self.image_base if v.is_const else value) & 0xFFFFFFFFFFFFFFFF
+        return ((value - self.image_base if v.is_const else value) + GUEST_BASE) & 0xFFFFFFFFFFFFFFFF
 
     def _intra_label(self, v: Varnode):
         """AArch64 SLEIGH intra-instruction branches (csel/csinc/ccmp lowering):
@@ -470,8 +488,8 @@ class Emitter:
         if PLT_START <= addr < PLT_END:
             self.line(f"call_import(c, mem, 0x{addr:06x}ull);")
             self.line("return;")
-        elif addr in self.f.addr_to_insn:
-            self.line(f"goto L_{addr:06x};")
+        elif (addr - GUEST_BASE) in self.f.addr_to_insn:
+            self.line(f"goto L_{addr - GUEST_BASE:06x};")
         else:
             self.line(f"c->pc = 0x{addr:06x}ull; goto dispatch;")
 
@@ -483,8 +501,8 @@ class Emitter:
         addr = self.target_addr(target)
         if PLT_START <= addr < PLT_END:
             self.line(f"if ({cond}) {{ call_import(c, mem, 0x{addr:06x}ull); return; }}")
-        elif addr in self.f.addr_to_insn:
-            self.line(f"if ({cond}) goto L_{addr:06x};")
+        elif (addr - GUEST_BASE) in self.f.addr_to_insn:
+            self.line(f"if ({cond}) goto L_{addr - GUEST_BASE:06x};")
         else:
             self.line(f"if ({cond}) {{ c->pc = 0x{addr:06x}ull; goto dispatch; }}")
 
@@ -495,9 +513,9 @@ class Emitter:
         f = self.f
         self.lines = []
         self.lines.append(f"void fn_{f.entry:06x}(Cpu *c, uint8_t *mem) {{")
-        body_insns = [i for i in f.insns if not (PLT_START <= i.addr < PLT_END)]
+        body_insns = [i for i in f.insns if not (PLT_START - GUEST_BASE <= i.addr < PLT_END - GUEST_BASE)]
         if not body_insns:
-            self.lines.append(f"    call_import(c, mem, 0x{f.entry:06x}u);")
+            self.lines.append(f"    call_import(c, mem, 0x{f.entry + GUEST_BASE:06x}ull);")
             self.lines.append("}")
             return "\n".join(self.lines) + "\n"
         for off, size in sorted(self.uniq.items(), key=lambda kv: int(kv[0])):
@@ -522,20 +540,22 @@ class Emitter:
                 self.emit_op(op)
             if len(insn.ops) in intra_targets:
                 self.lines.append(f"L_{insn.addr:06x}_op{len(insn.ops)}: ;")
+            if insn.mnemonic in ("ldaxr", "ldaxrh", "ldaxrb", "ldxr", "ldxrh", "ldxrb"):
+                self.line("c->exc = 1; /* load-exclusive sets monitor */")
             last = insn.ops[-1].opcode if insn.ops else ""
             if last not in ("BRANCH", "BRANCHIND", "RETURN"):
                 nxt = insn.addr + insn.length
                 if nxt in insns:
                     self.lines.append(f"    goto L_{nxt:06x};")
                 else:
-                    self.lines.append(f"    c->pc = 0x{nxt:06x}ull; goto dispatch;")
+                    self.lines.append(f"    c->pc = 0x{nxt + GUEST_BASE:06x}ull; goto dispatch;")
             self.lines.append("")
 
         self.lines.append("    if (0) goto dispatch;")
         self.lines.append("dispatch:")
         self.lines.append("    switch (c->pc) {")
         for insn in body_insns:
-            self.lines.append(f"    case 0x{insn.addr:06x}u: goto L_{insn.addr:06x};")
+            self.lines.append(f"    case 0x{insn.addr + GUEST_BASE:06x}ull: goto L_{insn.addr:06x};")
         self.lines.append("    default:")
         self.lines.append("        call_indirect(c, mem, c->pc);")
         self.lines.append("        return;")
@@ -559,7 +579,7 @@ class Emitter:
             "",
             body,
         ]
-        return "\n".join(lines) + "\n"
+        return _apply_prefix("\n".join(lines) + "\n")
 
 
 PRELUDE = """/* arithmetic helpers matching P-code semantics */
@@ -827,6 +847,8 @@ def main() -> int:
     ap.add_argument("--plt-start", type=lambda x: int(x, 0), default=0)
     ap.add_argument("--plt-end", type=lambda x: int(x, 0), default=0)
     ap.add_argument("--plt-defs", help="file of 'plt defval' hex pairs (tools/gen_plt_map.py arg2)")
+    ap.add_argument("--prefix", default="", help="symbol prefix for multi-lib linking")
+    ap.add_argument("--guest-base", type=lambda x: int(x, 0), default=0)
     args = ap.parse_args()
 
     _header, funcs = parse(Path(args.tsv))
@@ -843,8 +865,9 @@ def main() -> int:
         return 2
 
     f = matches[0]
-    global PLT_START, PLT_END, IMAGE_BASE, PLT_DEFS
+    global PLT_START, PLT_END, IMAGE_BASE, PLT_DEFS, PREFIX, GUEST_BASE
     PLT_START, PLT_END = args.plt_start, args.plt_end
+    PREFIX, GUEST_BASE = args.prefix, args.guest_base
     if args.plt_defs:
         for line in Path(args.plt_defs).read_text().splitlines():
             a, b = line.split()

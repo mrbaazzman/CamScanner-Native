@@ -4,11 +4,18 @@
 #include <stdlib.h>
 #include <string.h>
 #include "dispatch_aarch64.h"
+#include "plt_map_magic.h"
 
-#define PLT_MEMCPY 0x112f0ull
-#define PLT_AES_SET_ENCRYPT_KEY 0x11500ull /* defined in guest -> call_target redirect */
-#define PLT_ANDROIDBITMAP_LOCKPIXELS 0x11700ull
-#define PLT_MALLOC 0x11710ull
+static uint64_t plt_of(const char *sym) {
+    for (unsigned i = 0; i < plt_map_count; i++)
+        if (!strcmp(sym, plt_map[i].sym)) return plt_map[i].plt;
+    fprintf(stderr, "symbol not in plt map: %s\n", sym);
+    abort();
+}
+#define PLT_MEMCPY plt_of("memcpy")
+#define PLT_AES_SET_ENCRYPT_KEY plt_of("_ZN10INTSIG_AES19AES_set_encrypt_keyEPKhiPNS_10aes_key_stE")
+#define PLT_ANDROIDBITMAP_LOCKPIXELS plt_of("AndroidBitmap_lockPixels")
+#define PLT_MALLOC plt_of("malloc")
 
 static Cpu cpu;
 static int failures;

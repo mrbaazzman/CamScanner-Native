@@ -48,10 +48,24 @@ libmagicenhancer 935 funcs / 240k ops; libpagescanner 5,668 funcs / 2.1M ops.
   fixed-point luma, integral, structuring element + erode, boundingRect) through real PLT
   addresses; dispatch/AES regressions still pass. Link tests with runtime/cv_shim.c included.
 
-## Phase 4b (next)
-- findContours (+hierarchy), inpaint, floodFill, SVD::compute, imread/imwrite (stb_image).
-- MNN/CVNN interpreter shim or recompile libCVNN.so; model_cipher model extraction.
-- libc++ guest-layout shims for std::string/vector/map used across the boundary
-  (std::string SSO layout, vector<Mat> already handled for split/merge).
-- Execute a full JNI root (deshadowImagePtrNew) end-to-end in the harness; wire into
-  CamScannerPC GUI (../CamScannerPC) as the front-end.
+## Phase 4b (done, parts 1-3)
+- findContours (Moore tracing + component tree, RETR modes, hierarchy), floodFill, inpaint
+  (diffusion), SVD (one-sided Jacobi), imread/imwrite via vendored stb_image.
+- libc++ shim: operator new/delete -> guest arena, to_string/stoi/stod, mutex/locale/ios
+  stubs, exception ctors/what (no unwinding), guest threads on host threads.
+- **PLT0 is 32 bytes** in these libs (entries start at plt+32) — gen_plt_map now decodes
+  each slot's GOT reference. Emitter fixes: CALL to PLT goes via call_import;
+  ExclusiveMonitorPass consumes the monitor (ldaxr sets it) — previous polarity hung
+  every stlxr spinlock forever.
+- libCVNN.so recompiled whole (2,691 funcs) via recomp/emit_all_aarch64.py and linked as a
+  second guest image at base 0x4000000 in one shared mem (dispatch CS_MULTI_LIB routing,
+  cross-lib export tables from tools/gen_exports.py, veneer decode in cs_unresolved_call).
+  Verified: cross-lib CVNN::Tensor::create/shape/setTensorSupportPack through magic PLT.
+  Note CVNN::Tensor::shape() returns a {size_t n; int* data} ref object in this build.
+
+## Phase 4c (next)
+- libMNN.so emit-all as third image (magic imports MNN::Interpreter/Tensor + ccinn from
+  liboctopus_classifier — check which lib provides ccinn::Net/Extractor exports).
+- Execute a full JNI root (deshadowImagePtrNew) end-to-end in the harness:
+  initDeshadowModelNew(env,this,sessionId) -> scanet::init_model; then deshadow on a
+  guest cv::Mat; wire result into CamScannerPC GUI (../CamScannerPC) via a small C API.
