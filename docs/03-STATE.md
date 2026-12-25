@@ -75,13 +75,18 @@ libmagicenhancer 935 funcs / 240k ops; libpagescanner 5,668 funcs / 2.1M ops.
 - Verified: 4-image cross-lib Tensor create/shape/setPack; dispatch/CV/AES regressions.
 
 ## Known blocker: deshadow E2E (runtime/test_desadow.c)
-initDeshadowModelNew -> scanet::init_model -> MNN InferNet initilize -> MNN singleton
-init (mnn_fn_08cfe4) -> vector<shared_ptr> reserve (mnn_fn_08d1f0) leaves the vector
-corrupt (begin/cap set, end=0, end value written at +8) and the shrink loop reads
-*(end-8). Suspected single-function miscompilation in the reserve emitted code;
-everything before it (in-lib AES model decrypt, MNN interpreter/session creation
-entry, thread pool with condvars) executes correctly.
-Next: diff fn_08d1f0 generated C against REA pseudocode store-by-store.
+Progress: init_model succeeds fully (3 InferNets, encrypted models decrypted via
+in-lib AES, MNN+CVNN sessions created, thread pool with real condvars). The
+reserve corruption was root-caused to SLEIGH SIMD chunk registers (reg20488 =
+q0 high half) being stored disjointly from q0 — fixed in the emitter.
+Current blocker: MNN Session::resize (called from dispatch at runSession entry)
+returns error keeping the needs-resize flag set (some module resize fails), so
+output tensor dims stay 0 and cvt_type_and_resize aborts in cv::resize on an
+empty Mat. Dispatch workaround clears the flag and calls Session::resize first;
+modules then execute but output dims are still 0.
+Next: trace which module resize fails in Session::resize (FUN_00157900 /
+FUN_0015a00c per-module calls) — likely dims propagating from the session input
+tensor created by to_tensor (prepare_image resize chain).
 
 ## Phase 5 (next)
 - Fix the reserve miscompilation -> deshadowImagePtrNew runs E2E in the harness.

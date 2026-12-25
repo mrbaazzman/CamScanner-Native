@@ -34,13 +34,17 @@
 #include "plt_map_ncnn.h"
 #include "exports_ncnn.h"
 #include "exports_magic.h"
+#include "plt_map_ocv.h"
+#include "exports_ocv.h"
 #define CVNN_GUEST_BASE 0x800000ull
 #define MNN_GUEST_BASE 0x1000000ull
 #define NCNN_GUEST_BASE 0x1800000ull
+#define OCV_GUEST_BASE 0x4000000ull
 extern void magic_call_target(Cpu *c, uint8_t *mem, uint64_t target);
 extern void cvnn_call_target(Cpu *c, uint8_t *mem, uint64_t target);
 extern void mnn_call_target(Cpu *c, uint8_t *mem, uint64_t target);
 extern void ncnn_call_target(Cpu *c, uint8_t *mem, uint64_t target);
+extern void ocv_call_target(Cpu *c, uint8_t *mem, uint64_t target);
 
 typedef struct { uint64_t plt; const char *sym; uint64_t defval; } CsPltEntry;
 typedef struct { const char *sym; uint64_t defval; } CsExportEntry;
@@ -64,6 +68,9 @@ static const CsLib cs_libs[] = {
     {NCNN_GUEST_BASE, ncnn_PLT_RANGE_START, ncnn_PLT_RANGE_END,
      (const CsPltEntry *)ncnn_plt_map, ncnn_plt_map_count,
      (const CsExportEntry *)ncnn_exports, ncnn_exports_count, ncnn_call_target},
+    {OCV_GUEST_BASE, ocv_PLT_RANGE_START, ocv_PLT_RANGE_END,
+     (const CsPltEntry *)ocv_plt_map, ocv_plt_map_count,
+     (const CsExportEntry *)ocv_exports, ocv_exports_count, ocv_call_target},
 };
 #define CS_NLIBS (sizeof(cs_libs) / sizeof(cs_libs[0]))
 
@@ -237,7 +244,42 @@ static int handle_import(Cpu *c, const char *sym) {
     if (!strcmp(sym, "AndroidBitmap_unlockPixels")) { ret_x0(c, 0); return 1; }
 
     if (!strcmp(sym, "__android_log_print") || !strcmp(sym, "__android_log_write")) {
-        fprintf(stderr, "[log] %s\n", gstr(a2));
+        /* format string in a2 (log_print) — substitute %d/%s/%u/%f from x3../d0.. */
+        const char *fmt = gstr(a2);
+        int gpi = 3, fpi = 0;
+        fprintf(stderr, "[log] ");
+        for (const char *p = fmt; *p; p++) {
+            if (*p != '%') { fputc(*p, stderr); continue; }
+            p++;
+            if (*p == '%') { fputc('%', stderr); continue; }
+            while (*p == '-' || *p == '+' || *p == ' ' || *p == '#' || *p == '0') p++;
+            while (*p >= '0' && *p <= '9') p++;
+            if (*p == '.') { p++; while (*p >= '0' && *p <= '9') p++; }
+            while (*p == 'l' || *p == 'h' || *p == 'z' || *p == 't' || *p == 'j') p++;
+            if (*p == 's') {
+                uint64_t sa = gpi < 8 ? c->x[gpi++] : 0;
+                if (sa && sa < guest_mem_size) fputs((const char *)(cs_mem + sa), stderr);
+            } else if (*p == 'd' || *p == 'i') {
+                long long v = gpi < 8 ? (long long)(int64_t)c->x[gpi++] : 0;
+                fprintf(stderr, "%lld", v);
+            } else if (*p == 'u' || *p == 'x' || *p == 'X' || *p == 'o') {
+                unsigned long long v = gpi < 8 ? (unsigned long long)c->x[gpi++] : 0;
+                fprintf(stderr, *p == 'u' ? "%llu" : *p == 'x' ? "%llx" : *p == 'X' ? "%llX" : "%llo", v);
+            } else if (*p == 'f' || *p == 'F' || *p == 'e' || *p == 'E' || *p == 'g' || *p == 'G') {
+                uint64_t u = fpi < 8 ? cpu_get_d(c, fpi++) : 0;
+                double dv; memcpy(&dv, &u, 8);
+                fprintf(stderr, "%g", dv);
+            } else if (*p == 'p') {
+                unsigned long long v = gpi < 8 ? (unsigned long long)c->x[gpi++] : 0;
+                fprintf(stderr, "0x%llx", v);
+            } else if (*p == 'c') {
+                int v = gpi < 8 ? (int)(int32_t)(uint32_t)c->x[gpi++] : 0;
+                fputc(v, stderr);
+            } else {
+                fputc('%', stderr); fputc(*p, stderr);
+            }
+        }
+        fputc('\n', stderr);
         ret_x0(c, 0); return 1;
     }
 
@@ -256,7 +298,7 @@ static int handle_import(Cpu *c, const char *sym) {
     if (!strcmp(sym, "free")) { cs_guest_free(a0); return 1; }
     if (!strcmp(sym, "aligned_alloc") || !strcmp(sym, "memalign")) { ret_x0(c, cs_guest_alloc(a1, a0)); return 1; }
     if (!strcmp(sym, "posix_memalign")) {
-        uint64_t p = cs_guest_alloc(*(uint64_t *)gp(a2), a1);
+        uint64_t p = cs_guest_alloc(a2, a1); /* (void** memptr, size_t alignment, size_t size) */
         *(uint64_t *)gp(a0) = p; ret_x0(c, 0); return 1;
     }
     if (!strcmp(sym, "strdup")) {
@@ -294,6 +336,20 @@ static int handle_import(Cpu *c, const char *sym) {
     if (!strcmp(sym, "fmaxf")) { set_s(c, 0, fmaxf(get_s(c, 0), get_s(c, 1))); return 1; }
     if (!strcmp(sym, "fminf")) { set_s(c, 0, fminf(get_s(c, 0), get_s(c, 1))); return 1; }
     if (!strcmp(sym, "hypotf")) { set_s(c, 0, hypotf(get_s(c, 0), get_s(c, 1))); return 1; }
+    if (!strcmp(sym, "lrint")) { ret_x0(c, (uint64_t)(int64_t)lrint(get_d(c, 0))); return 1; }
+    if (!strcmp(sym, "lrintf")) { ret_x0(c, (uint64_t)(int64_t)lrintf(get_s(c, 0))); return 1; }
+    if (!strcmp(sym, "llrint")) { ret_x0(c, (uint64_t)llrint(get_d(c, 0))); return 1; }
+    if (!strcmp(sym, "llrintf")) { ret_x0(c, (uint64_t)llrintf(get_s(c, 0))); return 1; }
+    if (!strcmp(sym, "lround")) { ret_x0(c, (uint64_t)(int64_t)lround(get_d(c, 0))); return 1; }
+    if (!strcmp(sym, "lroundf")) { ret_x0(c, (uint64_t)(int64_t)lroundf(get_s(c, 0))); return 1; }
+    if (!strcmp(sym, "llround")) { ret_x0(c, (uint64_t)llround(get_d(c, 0))); return 1; }
+    if (!strcmp(sym, "llroundf")) { ret_x0(c, (uint64_t)llroundf(get_s(c, 0))); return 1; }
+    if (!strcmp(sym, "rint")) { set_d(c, 0, rint(get_d(c, 0))); return 1; }
+    if (!strcmp(sym, "rintf")) { set_s(c, 0, rintf(get_s(c, 0))); return 1; }
+    if (!strcmp(sym, "nearbyint")) { set_d(c, 0, nearbyint(get_d(c, 0))); return 1; }
+    if (!strcmp(sym, "nearbyintf")) { set_s(c, 0, nearbyintf(get_s(c, 0))); return 1; }
+    if (!strcmp(sym, "fma")) { set_d(c, 0, fma(get_d(c, 0), get_d(c, 1), get_d(c, 2))); return 1; }
+    if (!strcmp(sym, "fmaf")) { set_s(c, 0, fmaf(get_s(c, 0), get_s(c, 1), get_s(c, 2))); return 1; }
 #undef FM1
 #undef DM1
 
@@ -331,10 +387,26 @@ static int handle_import(Cpu *c, const char *sym) {
  * vtables but owned by no Ghidra function. Decode and route to the target
  * (PLT stub or direct function). Returns 1 if handled. */
 int cs_unresolved_call(Cpu *c, uint8_t *mem, uint64_t target) {
+    static int depth;
     if (target + 4 > guest_mem_size) return 0;
     uint32_t w;
     memcpy(&w, mem + target, 4);
-    if ((w & 0xFC000000u) != 0x14000000u) return 0; /* not unconditional B */
+    if ((w & 0xFC000000u) != 0x14000000u) {
+        /* Not a veneer: may be a cross-lib direct entry (function pointer from
+         * another image's vtable called via this lib's call_indirect). */
+#ifdef CS_MULTI_LIB
+        if (depth < 4) {
+            const CsLib *L = cs_lib_for_addr(target);
+            if (L && target >= L->base) {
+                depth++;
+                L->call_target_fn(c, mem, target);
+                depth--;
+                return 1;
+            }
+        }
+#endif
+        return 0;
+    }
     int32_t imm = (int32_t)(w << 6) >> 6;
     uint64_t dest = target + (uint64_t)((int64_t)imm * 4);
     if (dest == target || dest >= guest_mem_size) return 0;
@@ -353,29 +425,81 @@ int cs_unresolved_call(Cpu *c, uint8_t *mem, uint64_t target) {
 }
 
 #ifdef CS_MULTI_LIB
+/* Resolution cache: guest PLT calls are not cached by the runtime, and
+ * cross-lib export search is linear — cache plt -> {lib, target} or shim. */
+typedef struct { uint64_t plt; const CsLib *lib; uint64_t target; const char *sym; } ResCacheEntry;
+static ResCacheEntry res_cache[8192];
+
+/* MNN Session flag at +0x40 ("needs resize") is set by resizeSession, which
+ * guest forward never calls (buffers are allocated at createSession). Clear
+ * it so Session::run proceeds with the created buffers. */
+static void cs_mnn_clear_resize_flag(Cpu *c, const char *sym) {
+    if (sym && !strcmp(sym, "_ZNK3MNN11Interpreter10runSessionEPNS_7SessionE")) {
+        uint64_t sess = c->x[1];
+        if (sess >= 0x1000 && sess + 0x41 < guest_mem_size && cs_mem[sess + 0x40]) {
+            /* Run the guest Session::resize(session) first (allocates buffers,
+             * sets output dims, clears flag itself); fall back to clearing. */
+            uint64_t save_x[9];
+            unsigned __int128 save_q[8];
+            for (int i = 0; i < 9; i++) save_x[i] = c->x[i];
+            for (int i = 0; i < 8; i++) save_q[i] = cpu_get_q(c, i);
+            c->x[0] = sess;
+            mnn_call_target(c, cs_mem, MNN_GUEST_BASE + 0x631acull); /* Session::resize */
+            for (int i = 0; i < 9; i++) c->x[i] = save_x[i];
+            for (int i = 0; i < 8; i++) cpu_set_q(c, i, save_q[i]);
+            if (cs_mem[sess + 0x40]) {
+                fprintf(stderr, "[dispatch] clearing MNN session needs-resize flag at 0x%llx (resize kept it set)\n",
+                        (unsigned long long)sess);
+                cs_mem[sess + 0x40] = 0;
+            } else {
+                fprintf(stderr, "[dispatch] MNN Session::resize ran for session 0x%llx\n",
+                        (unsigned long long)sess);
+            }
+        }
+    }
+}
+
 void call_import(Cpu *c, uint8_t *mem, uint64_t plt) {
     cs_cpu = c; cs_mem = mem;
-    const CsLib *lib = cs_lib_for_plt(plt);
-    const CsPltEntry *e = lib ? cs_find_plt(lib, plt - lib->base) : NULL;
-    if (lib && e && e->defval) {
-        lib->call_target_fn(c, mem, e->defval + lib->base);
-        return;
-    }
-    const char *sym = e ? e->sym : NULL;
-    if (sym && handle_import(c, sym)) return;
-    if (sym) { /* cross-lib defined symbol: route by name via export tables */
-        for (unsigned li = 0; li < CS_NLIBS; li++) {
-            const CsLib *L = &cs_libs[li];
-            for (unsigned i = 0; i < L->exports_count; i++)
-                if (!strcmp(sym, L->exports[i].sym)) {
-                    L->call_target_fn(c, mem, L->exports[i].defval + L->base);
-                    return;
-                }
+    ResCacheEntry *ce = &res_cache[(plt ^ (plt >> 13)) & 8191];
+    if (ce->plt == plt && ce->sym) {
+        cs_mnn_clear_resize_flag(c, ce->sym);
+        if (ce->lib) { ce->lib->call_target_fn(c, mem, ce->target); return; }
+        if (handle_import(c, ce->sym)) return;
+        /* fallthrough to abort below */
+    } else {
+        const CsLib *lib = cs_lib_for_plt(plt);
+        const CsPltEntry *e = lib ? cs_find_plt(lib, plt - lib->base) : NULL;
+        if (lib && e && e->defval) {
+            *ce = (ResCacheEntry){plt, lib, e->defval + lib->base, e->sym};
+            lib->call_target_fn(c, mem, ce->target);
+            return;
         }
-        fprintf(stderr, "[dispatch] unimplemented import: %s (plt=0x%llx)\n", sym, (unsigned long long)plt);
+        const char *sym = e ? e->sym : NULL;
+        cs_mnn_clear_resize_flag(c, sym);
+        if (sym) { /* cross-lib defined symbol (e.g. libopencv) before shims */
+            for (unsigned li = 0; li < CS_NLIBS; li++) {
+                const CsLib *L = &cs_libs[li];
+                for (unsigned i = 0; i < L->exports_count; i++)
+                    if (!strcmp(sym, L->exports[i].sym)) {
+                        *ce = (ResCacheEntry){plt, L, L->exports[i].defval + L->base, sym};
+                        L->call_target_fn(c, mem, ce->target);
+                        return;
+                    }
+            }
+            if (handle_import(c, sym)) {
+                *ce = (ResCacheEntry){plt, NULL, 0, sym};
+                return;
+            }
+        }
+        if (sym) {
+            fprintf(stderr, "[dispatch] unimplemented import: %s (plt=0x%llx)\n", sym, (unsigned long long)plt);
+            abort();
+        }
+        fprintf(stderr, "[dispatch] call_import unknown plt=0x%llx\n", (unsigned long long)plt);
         abort();
     }
-    fprintf(stderr, "[dispatch] call_import unknown plt=0x%llx\n", (unsigned long long)plt);
+    fprintf(stderr, "[dispatch] unimplemented import (cached shim declined): plt=0x%llx\n", (unsigned long long)plt);
     abort();
 }
 #else

@@ -8,7 +8,7 @@
 #include "exports_cvnn.h"
 
 #define CVNN_GB 0x800000ull
-#define ARENA_START 0x2000000ull
+#define ARENA_START 0x5000000ull
 extern void magic_call_target(Cpu *c, uint8_t *mem, uint64_t target);
 extern void cvnn_call_target(Cpu *c, uint8_t *mem, uint64_t target);
 

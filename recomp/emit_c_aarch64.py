@@ -106,6 +106,19 @@ REGS = {
 }
 
 
+def _simd_chunk(name: str):
+    """Unnamed SLEIGH regs in the z/TMPZ files (0x5000/0x4800, 32B stride):
+    chunk 1 is the high 64 bits of q_n/TMPQn. Returns (kind, n, chunk) or None."""
+    m = re.fullmatch(r"reg(\d+)", name)
+    if not m:
+        return None
+    off = int(m.group(1))
+    for base, kind, cnt in ((0x5000, "z", 32), (0x4800, "tmpz", 6)):
+        if base <= off < base + 32 * cnt:
+            return kind, (off - base) // 32, ((off - base) % 32) // 8
+    return None
+
+
 def reg_expr(name: str, size: int = 8) -> str:
     m = re.fullmatch(r"([xw])(\d+)", name)
     if m:
@@ -113,6 +126,16 @@ def reg_expr(name: str, size: int = 8) -> str:
         if name[0] == "w":
             return f"(uint32_t)c->x[{n}]"
         return f"(uint64_t)c->x[{n}]" if size == 8 else f"(uint32_t)c->x[{n}]"
+    sc = _simd_chunk(name)
+    if sc:
+        kind, n, chunk = sc
+        if chunk == 1:
+            if kind == "z":
+                return f"(uint64_t)(cpu_get_q(c, {n}) >> 64)"
+            return f"(uint64_t)(c->TMPQ{n + 1} >> 64)"
+        if chunk == 0:  # named d/tmpd views normally; safety net
+            return f"cpu_get_d(c, {n})" if kind == "z" else f"c->TMPD{n + 1}"
+        return f"c->ureg[{int(name[3:]) - 16384}]"  # upper z chunks: scratch only
     m = re.fullmatch(r"reg(\d+)", name)
     if m:
         return f"c->ureg[{int(m.group(1)) - 16384}]"
@@ -133,6 +156,18 @@ def reg_expr(name: str, size: int = 8) -> str:
 
 def reg_write(name: str, expr: str, size: int) -> str:
     cast = cast_expr(expr, size)
+    sc = _simd_chunk(name)
+    if sc:
+        kind, n, chunk = sc
+        if chunk == 1:
+            if kind == "z":
+                return (f"cpu_set_q(c, {n}, (cpu_get_q(c, {n}) & 0xffffffffffffffffull) | "
+                        f"((unsigned __int128)(uint64_t)({expr}) << 64));")
+            return (f"c->TMPQ{n + 1} = (c->TMPQ{n + 1} & "
+                    f"(unsigned __int128)0xffffffffffffffffull) | ((unsigned __int128)(uint64_t)({expr}) << 64);")
+        if chunk == 0:
+            return f"cpu_set_d(c, {n}, {cast});" if kind == "z" else f"c->TMPD{n + 1} = {cast};"
+        return f"c->ureg[{int(name[3:]) - 16384}] = {cast};"
     if re.fullmatch(r"[wq]\d+", name) and name[0] == "q":
         return f"cpu_set_q(c, {int(name[1:])}, {cast});"
     if re.fullmatch(r"s\d+", name):
@@ -522,6 +557,8 @@ class Emitter:
             ctype = "unsigned __int128" if size > 8 else ("uint64_t" if size > 4 else "uint32_t")
             self.lines.append(f"    {ctype} {self.u(off)} __attribute__((unused)) = 0;")
         self.lines.append(f"    goto L_{f.entry:06x};")
+        if f.entry not in {i.addr for i in body_insns}:
+            self.lines.append(f"L_{f.entry:06x}: ;")
         self.lines.append("")
         insns = {i.addr: i for i in body_insns}
         for insn in body_insns:

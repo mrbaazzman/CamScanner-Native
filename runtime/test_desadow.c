@@ -11,7 +11,7 @@
 #include <string.h>
 #include "dispatch_aarch64.h"
 
-#define ARENA_START 0x2000000ull
+#define ARENA_START 0x5000000ull
 extern void magic_call_target(Cpu *c, uint8_t *mem, uint64_t target);
 
 static Cpu cpu;
@@ -40,7 +40,7 @@ int main(int argc, char **argv) {
     fseek(f, 0, SEEK_END);
     long sz = ftell(f);
     fseek(f, 0, SEEK_SET);
-    mem_size = (uint64_t)sz;
+    mem_size = (uint64_t)sz + 0x18000000ull; /* +384MB arena for model activations */
     mem = calloc(1, mem_size);
     if (fread(mem, 1, sz, f) != (size_t)sz) return 2;
     fclose(f);
@@ -80,10 +80,8 @@ int main(int argc, char **argv) {
 
     reset_cpu();
     cpu.x[0] = env; cpu.x[1] = 0; cpu.x[2] = imgptr;
-    cpu.x[3] = 0; /* param4 mode */
-    cpu.x[4] = (uint64_t)cpu.x[0]; /* placeholder, replaced below */
-    /* sessionId is param5 (w4): use init return (low 32) */
-    cpu.x[4] = (uint64_t)(uint32_t)init_ret;
+    cpu.x[3] = 1; /* param4 EnhanceMode: 1 = deshadow (scanet::enhance checks ==1) */
+    cpu.x[4] = (uint64_t)(uint32_t)init_ret; /* param5 sessionId */
     printf("[desadow] calling deshadowImagePtrNew (session=%lld)...\n", (long long)(int32_t)(uint32_t)init_ret);
     magic_call_target(&cpu, mem, 0x157b8ull);
     long long ret = (long long)(int32_t)(uint32_t)cpu.x[0];

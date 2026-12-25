@@ -2,6 +2,7 @@
 analysis/libs/
 analysis/reports/*_pcode.tsv
 analysis/reports/*_extra.tsv
+analysis/reports/*_gap*.tsv
 analysis/ghidra-work/
 build/
 __pycache__/

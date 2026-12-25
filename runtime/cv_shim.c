@@ -181,6 +181,36 @@ static int do_imwrite(Cpu *c);
 static void read_cvstring(uint64_t str_addr, char *buf, size_t bufsz);
 static void read_ndk_string(uint64_t str_addr, char *buf, size_t bufsz, size_t *out_len);
 
+/* Size/Point/Range args: non-trivial OpenCV types are passed by pointer
+ * (AAPCS invisible reference); fall back to packed-register unpacking if the
+ * register value is not a plausible guest pointer. */
+static void read_int_pair(uint64_t regval, int32_t *a, int32_t *b) {
+    if (regval >= 0x1000 && regval <= guest_mem_size - 8) {
+        *a = *(int32_t *)(cs_mem + regval);
+        *b = *(int32_t *)(cs_mem + regval + 4);
+    } else {
+        *a = (int32_t)(uint32_t)regval;
+        *b = (int32_t)(uint32_t)(regval >> 32);
+    }
+}
+static void read_rect_arg(uint64_t r0, uint64_t r1, int32_t out[4]) {
+    if (r0 >= 0x1000 && r0 <= guest_mem_size - 16) {
+        memcpy(out, cs_mem + r0, 16);
+    } else {
+        out[0] = (int32_t)(uint32_t)r0; out[1] = (int32_t)(uint32_t)(r0 >> 32);
+        out[2] = (int32_t)(uint32_t)r1; out[3] = (int32_t)(uint32_t)(r1 >> 32);
+    }
+}
+
+
+/* MatExpr is non-trivial (user ctors): returned via sret pointer in x8.
+ * Also keep x0 = p for trivial-return callers/tests. */
+static void ret_matexpr(Cpu *c, uint64_t hdr) {
+    if (c->x[8] && c->x[8] < guest_mem_size)
+        *(uint64_t *)(cs_mem + c->x[8]) = hdr;
+    c->x[0] = hdr;
+}
+
 static void read_scalar(uint64_t addr, double out[4]) {
     memcpy(out, cs_mem + addr, sizeof(double) * 4);
 }
@@ -383,8 +413,9 @@ int cv_shim_handle(Cpu *c, const char *sym) {
         return 1;
     }
     if (S("_ZN2cv3MatC1ENS_5Size_IiEEiPvm") || S("_ZN2cv3MatC2ENS_5Size_IiEEiPvm")) {
-        int cols = (int32_t)(uint32_t)x1, rows = (int32_t)(uint32_t)x2, type = (int32_t)(uint32_t)x3;
-        uint64_t data = x4, step = c->x[5];
+        int32_t sw, sh; read_int_pair(x1, &sw, &sh);
+        int cols = sw, rows = sh, type = (int32_t)(uint32_t)x2;
+        uint64_t data = x3, step = x4;
         int cn = ((type >> 3) & 511) + 1, es1 = depth_es1[type & 7];
         uint64_t step0 = step ? step : (uint64_t)cols * es1 * cn;
         mat_init_fields(x0, rows, cols, type, data, step0, (uint64_t)es1 * cn, step0 == (uint64_t)cols * es1 * cn, 0, 0);
@@ -397,16 +428,18 @@ int cv_shim_handle(Cpu *c, const char *sym) {
         return 1;
     }
     if (S("_ZN2cv3MatC1ENS_5Size_IiEEiRKNS_6Scalar_IdEE")) {
-        int cols = (int32_t)(uint32_t)x1, rows = (int32_t)(uint32_t)x2, type = (int32_t)(uint32_t)x3;
+        int32_t sw, sh; read_int_pair(x1, &sw, &sh);
+        int cols = sw, rows = sh, type = (int32_t)(uint32_t)x2;
         mat_create(x0, rows, cols, type);
-        double sv[4]; read_scalar(x4, sv); fill_scalar(gm(x0), sv);
+        double sv[4]; read_scalar(x3, sv); fill_scalar(gm(x0), sv);
         return 1;
     }
     if (S("_ZN2cv3MatC1ERKS0_RKNS_5RangeES5_") || S("_ZN2cv3MatC2ERKS0_RKNS_5RangeES5_")) {
         mat_copy_header(x0, x1);
         GMat *m = gm(x0);
-        int rs = (int32_t)(uint32_t)x2, re = (int32_t)(uint32_t)(x2 >> 32);
-        int cs2 = (int32_t)(uint32_t)x3, ce = (int32_t)(uint32_t)(x3 >> 32);
+        int32_t rs, re, cs2, ce;
+        read_int_pair(x2, &rs, &re);
+        read_int_pair(x3, &cs2, &ce);
         if (!(rs == INT32_MIN && re == INT32_MAX)) {
             m->data += gstep0(m) * (uint64_t)rs; m->rows = re - rs; m->flags |= SUBMAT_FLAG;
         }
@@ -421,8 +454,8 @@ int cv_shim_handle(Cpu *c, const char *sym) {
     if (S("_ZN2cv3MatC1ERKS0_RKNS_5Rect_IiEE") || S("_ZN2cv3MatC2ERKS0_RKNS_5Rect_IiEE")) {
         mat_copy_header(x0, x1);
         GMat *m = gm(x0);
-        int rx = (int32_t)(uint32_t)x2, ry = (int32_t)(uint32_t)(x2 >> 32);
-        int rw = (int32_t)(uint32_t)x3, rh = (int32_t)(uint32_t)(x3 >> 32);
+        int32_t rectv[4]; read_rect_arg(x2, x3, rectv);
+        int rx = rectv[0], ry = rectv[1], rw = rectv[2], rh = rectv[3];
         m->data += (uint64_t)ry * gstep0(m) + (uint64_t)rx * gstep1(m);
         m->rows = rh; m->cols = rw; m->flags |= SUBMAT_FLAG;
         m->dataend = m->datastart + (rh > 0 ? (uint64_t)(rh - 1) * gstep0(m) + (uint64_t)rw * gstep1(m) : 0);
@@ -599,15 +632,16 @@ int cv_shim_handle(Cpu *c, const char *sym) {
     }
     if (S("_ZN2cv3Mat5zerosEiii") || S("_ZN2cv3Mat5zerosENS_5Size_IiEEi")) {
         int rows, cols, type;
-        /* static: (rows,cols,type) or (Size{width,height},type) — no this */
-        int a0 = (int32_t)(uint32_t)x0, a1 = (int32_t)(uint32_t)x1;
-        type = (int32_t)(uint32_t)x2;
-        if (strstr(sym, "ENS_5Size_")) { cols = a0; rows = a1; }
-        else { rows = a0; cols = a1; }
+        if (strstr(sym, "ENS_5Size_")) {
+            int32_t sw, sh; read_int_pair(x0, &sw, &sh);
+            cols = sw; rows = sh; type = (int32_t)(uint32_t)x1;
+        } else {
+            rows = (int32_t)(uint32_t)x0; cols = (int32_t)(uint32_t)x1; type = (int32_t)(uint32_t)x2;
+        }
         uint64_t hdr = cs_guest_alloc(96, 16);
         memset(cs_mem + hdr, 0, 96);
         mat_create(hdr, rows, cols, type);
-        c->x[0] = hdr; /* MatExpr.p */
+        ret_matexpr(c, hdr); /* MatExpr.p */
         return 1;
     }
 
@@ -622,7 +656,7 @@ int cv_shim_handle(Cpu *c, const char *sym) {
             for (int xx = 0; xx < a->cols; xx++)
                 for (int ch = 0; ch < cn; ch++)
                     set_elem(d, y, xx, ch, get_elem(a, y, xx, ch) + get_elem(b, y, xx, ch));
-        c->x[0] = hdr;
+        ret_matexpr(c, hdr);
         return 1;
     }
     if (S("_ZN2cv3absERKNS_3MatE")) {
@@ -634,7 +668,7 @@ int cv_shim_handle(Cpu *c, const char *sym) {
         for (int y = 0; y < a->rows; y++)
             for (int xx = 0; xx < a->cols; xx++)
                 for (int ch = 0; ch < cn; ch++) set_elem(d, y, xx, ch, fabs(get_elem(a, y, xx, ch)));
-        c->x[0] = hdr;
+        ret_matexpr(c, hdr);
         return 1;
     }
     if (S("_ZN2cvgtERKNS_3MatEd") || S("_ZN2cvleERKNS_3MatEd") || S("_ZN2cvgeERKNS_3MatEd")) {
@@ -650,7 +684,7 @@ int cv_shim_handle(Cpu *c, const char *sym) {
                 int r = cmp == 1 ? va > v : cmp == 3 ? va <= v : va >= v;
                 set_elem(d, y, xx, 0, r ? 255 : 0);
             }
-        c->x[0] = hdr;
+        ret_matexpr(c, hdr);
         return 1;
     }
     if (S("_ZN2cvmlERKNS_3MatEd") || S("_ZN2cvdvERKNS_3MatEd")) {
@@ -667,7 +701,7 @@ int cv_shim_handle(Cpu *c, const char *sym) {
                     double va = get_elem(a, y, xx, ch);
                     set_elem(d, y, xx, ch, ismul ? va * v : (v != 0 ? va / v : 0));
                 }
-        c->x[0] = hdr;
+        ret_matexpr(c, hdr);
         return 1;
     }
     if (S("_ZN2cvdvEdRKNS_3MatE")) {
@@ -684,16 +718,16 @@ int cv_shim_handle(Cpu *c, const char *sym) {
                     double va = get_elem(a, y, xx, ch);
                     set_elem(d, y, xx, ch, va != 0 ? v / va : 0);
                 }
-        c->x[0] = hdr;
+        ret_matexpr(c, hdr);
         return 1;
     }
 
     /* ----- array ops ----- */
     if (S("_ZN2cv12GaussianBlurERKNS_11_InputArrayERKNS_12_OutputArrayENS_5Size_IiEEddi")) {
         GMat *s = gm(unwrap(x0, "GaussianBlur src"));
-        int kw = (int32_t)(uint32_t)x2, kh = (int32_t)(uint32_t)x3;
+        int32_t kw, kh; read_int_pair(x2, &kw, &kh);
         double sx = get_dreg(c, 0), sy = get_dreg(c, 1);
-        int bt = (int32_t)(uint32_t)x4;
+        int bt = (int32_t)(uint32_t)x3;
         if (kw <= 0 || kh <= 0) { /* no blur: copy */ double z[4]={0,0,0,0}; binary_op(x1, s, NULL, OP_ADD, 0, z, 0); return 1; }
         double *kx = malloc(sizeof(double) * kw), *ky = malloc(sizeof(double) * kh);
         get_gauss_kernel(kw, sx <= 0 && kh != kw ? sy : sx, kx);
@@ -705,8 +739,8 @@ int cv_shim_handle(Cpu *c, const char *sym) {
     }
     if (S("_ZN2cv4blurERKNS_11_InputArrayERKNS_12_OutputArrayENS_5Size_IiEENS_6Point_IiEEi")) {
         GMat *s = gm(unwrap(x0, "blur src"));
-        int kw = (int32_t)(uint32_t)x2, kh = (int32_t)(uint32_t)x3;
-        int bt = (int32_t)(uint32_t)(c->x[5]);
+        int32_t kw, kh; read_int_pair(x2, &kw, &kh);
+        int bt = (int32_t)(uint32_t)(c->x[4]);
         double *kx = malloc(sizeof(double) * kw), *ky = malloc(sizeof(double) * kh);
         for (int i = 0; i < kw; i++) kx[i] = 1.0 / kw;
         for (int i = 0; i < kh; i++) ky[i] = 1.0 / kh;
@@ -723,7 +757,8 @@ int cv_shim_handle(Cpu *c, const char *sym) {
         return 1;
     }
     if (S("_ZN2cv21getStructuringElementEiNS_5Size_IiEENS_6Point_IiEE")) {
-        int shape = (int32_t)(uint32_t)x0, kw = (int32_t)(uint32_t)x1, kh = (int32_t)(uint32_t)x2;
+        int shape = (int32_t)(uint32_t)x0;
+        int32_t kw, kh; read_int_pair(x1, &kw, &kh);
         uint64_t dst = c->x[8];
         mat_create(dst, kh, kw, 0); /* CV_8UC1 */
         GMat *d = gm(dst);
@@ -825,9 +860,9 @@ int cv_shim_handle(Cpu *c, const char *sym) {
     }
     if (S("_ZN2cv6resizeERKNS_11_InputArrayERKNS_12_OutputArrayENS_5Size_IiEEddi")) {
         GMat *s = gm(unwrap(x0, "resize src"));
-        int dw = (int32_t)(uint32_t)x2, dh = (int32_t)(uint32_t)x3;
+        int32_t dw, dh; read_int_pair(x2, &dw, &dh);
         double fx = get_dreg(c, 0), fy = get_dreg(c, 1);
-        int interp = (int32_t)(uint32_t)x4;
+        int interp = (int32_t)(uint32_t)x3;
         extern void cv_resize(void *, GMat *, uint64_t, int, int, double, double, int);
         cv_resize(c, s, x1, dw, dh, fx, fy, interp);
         return 1;
@@ -1012,8 +1047,13 @@ int cv_shim_handle(Cpu *c, const char *sym) {
         int rx = (int)floor(mnx), ry = (int)floor(mny);
         int rw = (int)ceil(mxx) - rx, rh = (int)ceil(mxy) - ry;
         if (s->rows == 0) { rx = ry = rw = rh = 0; }
-        c->x[0] = ((uint64_t)(uint32_t)rx) | ((uint64_t)(uint32_t)ry << 32);
-        c->x[1] = ((uint64_t)(uint32_t)rw) | ((uint64_t)(uint32_t)rh << 32);
+        /* Rect is non-trivial: returned via sret pointer in x8 */
+        uint64_t rp = c->x[8];
+        *(int32_t *)(cs_mem + rp) = rx;
+        *(int32_t *)(cs_mem + rp + 4) = ry;
+        *(int32_t *)(cs_mem + rp + 8) = rw;
+        *(int32_t *)(cs_mem + rp + 12) = rh;
+        c->x[0] = rp;
         return 1;
     }
     if (S("_ZN2cv11minAreaRectERKNS_11_InputArrayE")) {
@@ -1234,7 +1274,7 @@ void cv_morphology(Cpu *c, const char *sym, uint64_t x0, uint64_t x1, uint64_t x
             for (int xx = 0; xx < kw; xx++)
                 ktaps[y * kw + xx] = get_elem(k, y, xx, 0) != 0 ? 1 : 0;
     }
-    int ax = (int32_t)(uint32_t)anchor_reg, ay = (int32_t)(uint32_t)(anchor_reg >> 32);
+    int32_t ax, ay; read_int_pair(anchor_reg, &ax, &ay);
     if (ax < 0 || ay < 0) { ax = kw / 2; ay = kh / 2; }
     if (bt == 0 && (bv[0] == 0 && bv[1] == 0 && bv[2] == 0 && bv[3] == 0) && !is_ex) {
         /* erode/dilate default border values when caller passed Scalar::all(+-DBL_MAX) it is read above;
@@ -1334,9 +1374,9 @@ void cv_resize(void *cpu_, GMat *s, uint64_t dst_wrap, int dw, int dh, double fx
     if (dw > 0 && dh > 0) { ow = dw; oh = dh; }
     else { ow = (int)lround(s->cols * fx); oh = (int)lround(s->rows * fy); }
     if (ow <= 0 || oh <= 0) { fprintf(stderr, "[cv] resize bad size\n"); abort(); }
-    if (interp == 2) interp = 1; /* AREA approximated by LINEAR (Phase 4a) */
-    if (interp != 0 && interp != 1) {
-        fprintf(stderr, "[cv] resize interp %d unsupported (Phase 4b)\n", interp); abort();
+    if (interp == 2) interp = 1; /* AREA approximated by LINEAR */
+    if (interp < 0 || interp > 4) {
+        fprintf(stderr, "[cv] resize interp %d unsupported\n", interp); abort();
     }
     uint64_t da = out_mat(dst_wrap, oh, ow, gtype(s));
     GMat *d = gm(da);
@@ -1352,7 +1392,7 @@ void cv_resize(void *cpu_, GMat *s, uint64_t dst_wrap, int dw, int dh, double fx
                     if (ix >= s->cols) ix = s->cols - 1;
                     if (iy >= s->rows) iy = s->rows - 1;
                     v = snap_at(snap, s->cols, cn, iy, ix, ch);
-                } else {
+                } else if (interp == 1) {
                     double gx = (x + 0.5) * sx - 0.5, gy = (y + 0.5) * sy - 0.5;
                     int x0 = (int)floor(gx), y0 = (int)floor(gy);
                     double dx = gx - x0, dy = gy - y0;
@@ -1365,6 +1405,41 @@ void cv_resize(void *cpu_, GMat *s, uint64_t dst_wrap, int dw, int dh, double fx
                                                 border_idx(xx, s->cols, 4), ch);
                             acc += w * vv; wsum += w;
                         }
+                    v = wsum ? acc / wsum : 0;
+                } else {
+                    /* CUBIC (3) / LANCZOS4 (4): separable kernel, widened when downscaling */
+                    double gx = (x + 0.5) * sx - 0.5, gy = (y + 0.5) * sy - 0.5;
+                    double fx_f = sx > 1 ? sx : 1, fy_f = sy > 1 ? sy : 1;
+                    int support = interp == 3 ? 2 : 4;
+                    double acc = 0, wsum = 0;
+                    int x_start = (int)ceil(gx - support * fx_f), x_end = (int)floor(gx + support * fx_f);
+                    int y_start = (int)ceil(gy - support * fy_f), y_end = (int)floor(gy + support * fy_f);
+                    for (int yy = y_start; yy <= y_end; yy++) {
+                        double dyv = (yy - gy) / fy_f;
+                        double wy;
+                        if (interp == 3) {
+                            double a = fabs(dyv);
+                            wy = a <= 1 ? 1.25*a*a*a - 2.25*a*a + 1 : a < 2 ? -0.75*(a*a*a - 5*a*a + 8*a - 4) : 0;
+                        } else {
+                            wy = (dyv > -4 && dyv < 4) ? (dyv == 0 ? 1 : sin(3.141592653589793*dyv)/(3.141592653589793*dyv) * sin(3.141592653589793*dyv/4)/(3.141592653589793*dyv/4)) : 0;
+                        }
+                        if (wy == 0) continue;
+                        for (int xx = x_start; xx <= x_end; xx++) {
+                            double dxv = (xx - gx) / fx_f;
+                            double wx;
+                            if (interp == 3) {
+                                double a = fabs(dxv);
+                                wx = a <= 1 ? 1.25*a*a*a - 2.25*a*a + 1 : a < 2 ? -0.75*(a*a*a - 5*a*a + 8*a - 4) : 0;
+                            } else {
+                                wx = (dxv > -4 && dxv < 4) ? (dxv == 0 ? 1 : sin(3.141592653589793*dxv)/(3.141592653589793*dxv) * sin(3.141592653589793*dxv/4)/(3.141592653589793*dxv/4)) : 0;
+                            }
+                            if (wx == 0) continue;
+                            double w = wx * wy;
+                            acc += w * snap_at(snap, s->cols, cn, border_idx(yy, s->rows, 4),
+                                               border_idx(xx, s->cols, 4), ch);
+                            wsum += w;
+                        }
+                    }
                     v = wsum ? acc / wsum : 0;
                 }
                 set_elem(d, y, x, ch, v);
@@ -2014,7 +2089,7 @@ static int do_flood_fill(Cpu *c, int with_mask) {
         reg_lo = c->x[4]; reg_up = c->x[5]; flags = (int32_t)(uint32_t)c->x[6];
     }
     GMat *img = gm(unwrap(img_wrap, "floodFill image"));
-    int sx = (int32_t)(uint32_t)reg_seed, sy = (int32_t)(uint32_t)(reg_seed >> 32);
+    int32_t sx, sy; read_int_pair(reg_seed, &sx, &sy);
     double newval[4] = {0,0,0,0}, lo[4] = {0,0,0,0}, up[4] = {0,0,0,0};
     if (reg_newval) read_scalar(reg_newval, newval);
     if (reg_lo) read_scalar(reg_lo, lo);

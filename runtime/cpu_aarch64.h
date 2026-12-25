@@ -26,13 +26,13 @@ typedef struct Cpu {
     uint64_t tmpCY, tmpOV, tmpNG, tmpZR;
 
     /* SLEIGH scratch regs observed in dumps: TMPD/TMPS/TMPQ, tmp_ldXn (atomics). */
-    uint64_t TMPD1, TMPD2, TMPD3, TMPD4, TMPS1, TMPS2, TMPS3, TMPS4, TMPS5, TMPS6, tmp_ldXn, tmp_stXn;
-    unsigned __int128 TMPQ1, TMPQ2, TMPQ3, TMPQ4;
+    uint64_t TMPD1, TMPD2, TMPD3, TMPD4, TMPD5, TMPD6, TMPS1, TMPS2, TMPS3, TMPS4, TMPS5, TMPS6, tmp_ldXn, tmp_stXn;
+    unsigned __int128 TMPQ1, TMPQ2, TMPQ3, TMPQ4, TMPQ5, TMPQ6;
     uint32_t exc; /* exclusive monitor state (ExclusiveMonitorPass/Status) */
 
     /* Unnamed SLEIGH reg varnodes reg16388..reg21496 (498 distinct in
      * libmagicenhancer): index = offset - 16384, range-checked by emitter. */
-    uint64_t ureg[5120];
+    uint64_t ureg[16384];
 
     uint64_t tpidr_el0; /* guest TLS base (read by function prologues) */
 } Cpu;

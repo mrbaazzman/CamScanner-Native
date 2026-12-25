@@ -707,6 +707,19 @@ int std_shim_handle(Cpu *c, const char *sym) {
         c->x[0] = (uint64_t)(int64_t)(g ? fputs(s, g->fp) : -1);
         return 1;
     }
+    if (!strcmp(sym, "printf")) {
+        VaReader r = {c, 0, 1, 0};
+        fmt_into(stdout, NULL, 0, (const char *)(cs_mem + x0), &r);
+        fflush(stdout);
+        c->x[0] = 0;
+        return 1;
+    }
+    if (!strcmp(sym, "putchar")) {
+        fputc((int)(int32_t)(uint32_t)x0, stdout);
+        fflush(stdout);
+        c->x[0] = x0;
+        return 1;
+    }
     if (!strcmp(sym, "puts")) {
         const char *s = (const char *)(cs_mem + x0);
         fputs(s, stdout); fputc('\n', stdout);

@@ -89,9 +89,11 @@ int main(int argc, char **argv) {
     uint64_t dst = make_mat(3, 3, 0, NULL);
     memset(&cpu, 0, sizeof cpu); cpu.sp = mem_size - 0x1000;
     cpu.x[0] = wrap(src); cpu.x[1] = wrap(dst);
-    cpu.x[2] = 3; cpu.x[3] = 3;
+    uint64_t ksz = cs_guest_alloc(8, 16);
+    *(int32_t *)(mem + ksz) = 3; *(int32_t *)(mem + ksz + 4) = 3;
+    cpu.x[2] = ksz; /* Size by pointer (non-trivial type) */
     set_dreg(&cpu, 0, 0); set_dreg(&cpu, 1, 0);
-    cpu.x[4] = 4; /* BORDER_REFLECT_101 */
+    cpu.x[3] = 4; /* BORDER_REFLECT_101 */
     call_import(&cpu, mem, plt_of("_ZN2cv12GaussianBlurERKNS_11_InputArrayERKNS_12_OutputArrayENS_5Size_IiEEddi"));
     {
         double k[3], sum = 0;
@@ -144,8 +146,11 @@ int main(int argc, char **argv) {
     /* 5. getStructuringElement MORPH_RECT 3x3 -> all ones; erode impulse -> zeros */
     uint64_t khdr = cs_guest_alloc(96, 16); memset(mem + khdr, 0, 96);
     memset(&cpu, 0, sizeof cpu); cpu.sp = mem_size - 0x1000;
-    cpu.x[0] = 0; cpu.x[1] = 3; cpu.x[2] = 3;
-    cpu.x[3] = 0xffffffffffffffffull; cpu.x[4] = 0;
+    uint64_t ksz2 = cs_guest_alloc(8, 16);
+    *(int32_t *)(mem + ksz2) = 3; *(int32_t *)(mem + ksz2 + 4) = 3;
+    uint64_t anch = cs_guest_alloc(8, 16);
+    *(int32_t *)(mem + anch) = -1; *(int32_t *)(mem + anch + 4) = -1;
+    cpu.x[0] = 0; cpu.x[1] = ksz2; cpu.x[2] = anch;
     cpu.x[8] = khdr;
     call_import(&cpu, mem, plt_of("_ZN2cv21getStructuringElementEiNS_5Size_IiEENS_6Point_IiEE"));
     {
@@ -166,18 +171,23 @@ int main(int argc, char **argv) {
     {
         TMat *dm = (TMat *)(mem + edst);
         int sum = 0; for (int i = 0; i < 9; i++) sum += mem[dm->data + (size_t)(i / 3) * dm->step_buf[0] + (i % 3) * dm->step_buf[1]];
-        CHECK(sum == 0, "erode impulse -> all zero");
+        char emsg[128];
+        snprintf(emsg, sizeof emsg, "erode impulse -> all zero (sum=%d, center=%d)", sum,
+                 mem[dm->data + dm->step_buf[0] + dm->step_buf[1]]);
+        CHECK(sum == 0, emsg);
     }
 
     /* 6. boundingRect of 32FC2 points */
     float pts[6] = {1,2, 5,3, 2,9};
     uint64_t psrc = make_mat(3, 1, 5 | (1 << 3), pts); /* CV_32FC2 = 5|8=13 */
+    uint64_t rectbuf = cs_guest_alloc(16, 16);
     memset(&cpu, 0, sizeof cpu); cpu.sp = mem_size - 0x1000;
     cpu.x[0] = wrap(psrc);
+    cpu.x[8] = rectbuf; /* Rect sret */
     call_import(&cpu, mem, plt_of("_ZN2cv12boundingRectERKNS_11_InputArrayE"));
     {
-        int rx = (int32_t)(uint32_t)cpu.x[0], ry = (int32_t)(uint32_t)(cpu.x[0] >> 32);
-        int rw = (int32_t)(uint32_t)cpu.x[1], rh = (int32_t)(uint32_t)(cpu.x[1] >> 32);
+        int rx = *(int32_t *)(mem + rectbuf), ry = *(int32_t *)(mem + rectbuf + 4);
+        int rw = *(int32_t *)(mem + rectbuf + 8), rh = *(int32_t *)(mem + rectbuf + 12);
         char msg[128];
         snprintf(msg, sizeof msg, "boundingRect (%d,%d,%d,%d) exp (1,2,4,7)", rx, ry, rw, rh);
         CHECK(rx == 1 && ry == 2 && rw == 4 && rh == 7, msg);
