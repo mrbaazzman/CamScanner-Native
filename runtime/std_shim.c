@@ -300,6 +300,12 @@ typedef struct {
     uint64_t result;
 } ThreadCtx;
 
+static uint64_t make_tls_block(void) {
+    uint64_t tls = cs_guest_alloc(4096, 16);
+    memset(cs_mem + tls, 0, 4096);
+    return tls;
+}
+
 #ifdef _WIN32
 static DWORD WINAPI thread_entry(LPVOID p) {
     ThreadCtx *ctx = (ThreadCtx *)p;
@@ -307,7 +313,7 @@ static DWORD WINAPI thread_entry(LPVOID p) {
     uint64_t stack = cs_guest_alloc(0x20000, 16);
     cpu->x[0] = ctx->arg;
     cpu->sp = stack + 0x20000;
-    cpu->tpidr_el0 = dummy_block();
+    cpu->tpidr_el0 = make_tls_block();
     call_target(cpu, cs_mem, ctx->fn);
     ctx->result = cpu->x[0];
     return 0;
@@ -319,7 +325,7 @@ static void *thread_entry(void *p) {
     uint64_t stack = cs_guest_alloc(0x20000, 16);
     cpu->x[0] = ctx->arg;
     cpu->sp = stack + 0x20000;
-    cpu->tpidr_el0 = dummy_block();
+    cpu->tpidr_el0 = make_tls_block();
     call_target(cpu, cs_mem, ctx->fn);
     ctx->result = cpu->x[0];
     return NULL;
