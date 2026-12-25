@@ -445,6 +445,8 @@ static void cs_mnn_clear_resize_flag(Cpu *c, const char *sym) {
             for (int i = 0; i < 8; i++) save_q[i] = cpu_get_q(c, i);
             c->x[0] = sess;
             mnn_call_target(c, cs_mem, MNN_GUEST_BASE + 0x631acull); /* Session::resize */
+            fprintf(stderr, "[dispatch] Session::resize returned %lld (flag@0x40=%d flag@0x42=%d)\n",
+                    (long long)(int64_t)c->x[0], cs_mem[sess + 0x40], cs_mem[sess + 0x42]);
             for (int i = 0; i < 9; i++) c->x[i] = save_x[i];
             for (int i = 0; i < 8; i++) cpu_set_q(c, i, save_q[i]);
             if (cs_mem[sess + 0x40]) {
